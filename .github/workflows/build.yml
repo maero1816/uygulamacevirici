@@ -1,0 +1,127 @@
+name: Build & Release APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Kaynak ZIP veya proje dosyalarını hazırla
+        id: prepare
+        run: |
+          set -e
+          LATEST_ZIP=$(for f in *.zip; do
+            [ -f "$f" ] || continue
+            ts=$(git log -1 --format="%ct" -- "$f" 2>/dev/null || echo 0)
+            echo "$ts $f"
+          done | sort -k1,1n -k2,2V | tail -n 1 | cut -d' ' -f2-)
+
+          if [ -n "$LATEST_ZIP" ]; then
+            echo "ZIP bulundu, açılıyor: $LATEST_ZIP"
+            rm -rf _build_src
+            mkdir -p _build_src
+            unzip -q -o "$LATEST_ZIP" -d _build_src
+            if [ -f "_build_src/settings.gradle.kts" ]; then
+              BUILD_DIR="_build_src"
+            else
+              BUILD_DIR=$(find _build_src -maxdepth 2 -name "settings.gradle.kts" -printf '%h\n' | head -n 1)
+            fi
+            if [ -z "$BUILD_DIR" ]; then
+              echo "ZIP içinde geçerli Gradle projesi bulunamadı."
+              exit 1
+            fi
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "build_dir=$BUILD_DIR" >> "$GITHUB_OUTPUT"
+          elif [ -f "settings.gradle.kts" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "build_dir=." >> "$GITHUB_OUTPUT"
+          else
+            echo "Henüz proje ZIP dosyası yüklenmedi. ZIP yüklediğinizde otomatik derlenecektir."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up JDK 17
+        if: steps.prepare.outputs.ready == 'true'
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Sabit imza anahtarını hazırla (üstüne kurulum için)
+        if: steps.prepare.outputs.ready == 'true'
+        run: |
+          set -e
+          if [ ! -f "keystore.jks" ]; then
+            echo "İlk derleme: sabit keystore.jks oluşturuluyor..."
+            keytool -genkeypair -v \
+              -keystore keystore.jks \
+              -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias apkcevirici \
+              -storepass apkcevirici123456 \
+              -keypass apkcevirici123456 \
+              -dname "CN=APK Cevirici, O=Personal, C=TR"
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add keystore.jks
+            git commit -m "Sabit imza anahtari eklendi [skip ci]"
+            git push origin HEAD
+          else
+            echo "Mevcut sabit keystore.jks kullanılıyor."
+          fi
+
+      - name: Set up Gradle
+        if: steps.prepare.outputs.ready == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build Signed Release APK
+        if: steps.prepare.outputs.ready == 'true'
+        run: |
+          set -e
+          BUILD_DIR="${{ steps.prepare.outputs.build_dir }}"
+          KS_PATH="${{ github.workspace }}/keystore.jks"
+          VER_CODE="${{ github.run_number }}"
+          VER_NAME="1.0.${{ github.run_number }}"
+          (
+            cd "$BUILD_DIR"
+            gradle assembleRelease --no-daemon \
+              -PappVersionCode="$VER_CODE" \
+              -PappVersionName="$VER_NAME" \
+              -PkeystorePath="$KS_PATH" \
+              -PkeystorePassword="apkcevirici123456" \
+              -PkeyAlias="apkcevirici" \
+              -PkeyPassword="apkcevirici123456"
+          )
+
+      - name: Publish to GitHub Releases
+        if: steps.prepare.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          BUILD_DIR="${{ steps.prepare.outputs.build_dir }}"
+          TAG="v1.0.${{ github.run_number }}"
+          APK_OUT="APK-Cevirici-${TAG}.apk"
+          cp "$BUILD_DIR/app/build/outputs/apk/release/app-release.apk" "$APK_OUT"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_OUT" --clobber
+          else
+            gh release create "$TAG" "$APK_OUT" \
+              --title "APK Çevirici $TAG" \
+              --notes "Otomatik derleme (#${{ github.run_number }}). Sabit imza anahtarı ile imzalandığı için önceki sürümü silmeden doğrudan üzerine kurabilirsiniz."
+          fi
