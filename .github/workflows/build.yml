@@ -15,17 +15,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Kaynak ZIP veya proje dosyalarını hazırla
         id: prepare
         run: |
           set -e
-          LATEST_ZIP=$(for f in *.zip; do
-            [ -f "$f" ] || continue
-            ts=$(git log -1 --format="%ct" -- "$f" 2>/dev/null || echo 0)
-            echo "$ts $f"
-          done | sort -k1,1n -k2,2V | tail -n 1 | cut -d' ' -f2-)
+          if [ -f "turkceyap.zip" ]; then
+            LATEST_ZIP="turkceyap.zip"
+          else
+            LATEST_ZIP=$(ls -1 *.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
 
           if [ -n "$LATEST_ZIP" ]; then
             echo "ZIP bulundu, açılıyor: $LATEST_ZIP"
@@ -47,7 +47,6 @@ jobs:
             echo "ready=true" >> "$GITHUB_OUTPUT"
             echo "build_dir=." >> "$GITHUB_OUTPUT"
           else
-            echo "Henüz proje ZIP dosyası yüklenmedi. ZIP yüklediğinizde otomatik derlenecektir."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -63,7 +62,6 @@ jobs:
         run: |
           set -e
           if [ ! -f "keystore.jks" ]; then
-            echo "İlk derleme: sabit keystore.jks oluşturuluyor..."
             keytool -genkeypair -v \
               -keystore keystore.jks \
               -storetype PKCS12 \
@@ -71,7 +69,7 @@ jobs:
               -alias apkcevirici \
               -storepass apkcevirici123456 \
               -keypass apkcevirici123456 \
-              -dname "CN=APK Cevirici, O=Personal, C=TR"
+              -dname "CN=TurkceYap, O=Personal, C=TR"
 
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -87,6 +85,31 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
+
+      - name: Otomatik Birim ve Regresyon Testlerini Çalıştır
+        id: unit_tests
+        if: steps.prepare.outputs.ready == 'true'
+        run: |
+          set -e
+          BUILD_DIR="${{ steps.prepare.outputs.build_dir }}"
+          (
+            cd "$BUILD_DIR"
+            gradle testDebugUnitTest --no-daemon
+          )
+          SUMMARY=$(python3 - "$BUILD_DIR" <<'PYEOF'
+          import glob, sys, xml.etree.ElementTree as ET
+          files = glob.glob(sys.argv[1] + "/app/build/test-results/testDebugUnitTest/TEST-*.xml")
+          total = fail = err = 0
+          for f in files:
+              root = ET.parse(f).getroot()
+              total += int(root.attrib.get("tests", 0))
+              fail += int(root.attrib.get("failures", 0))
+              err += int(root.attrib.get("errors", 0))
+          print(f"{total - fail - err}/{total} otomatik regresyon testi geçti")
+          PYEOF
+          )
+          echo "Test özeti: $SUMMARY"
+          echo "summary=$SUMMARY" >> "$GITHUB_OUTPUT"
 
       - name: Build Signed Release APK
         if: steps.prepare.outputs.ready == 'true'
@@ -115,13 +138,13 @@ jobs:
           set -e
           BUILD_DIR="${{ steps.prepare.outputs.build_dir }}"
           TAG="v1.0.${{ github.run_number }}"
-          APK_OUT="APK-Cevirici-${TAG}.apk"
+          APK_OUT="TurkceYap-${TAG}.apk"
           cp "$BUILD_DIR/app/build/outputs/apk/release/app-release.apk" "$APK_OUT"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_OUT" --clobber
           else
             gh release create "$TAG" "$APK_OUT" \
-              --title "APK Çevirici $TAG" \
-              --notes "Otomatik derleme (#${{ github.run_number }}). Sabit imza anahtarı ile imzalandığı için önceki sürümü silmeden doğrudan üzerine kurabilirsiniz."
+              --title "TürkçeYap $TAG" \
+              --notes "Otomatik derleme (#${{ github.run_number }}) • ${{ steps.unit_tests.outputs.summary }}. Sabit imza anahtarı ile imzalandığı için önceki sürümü silmeden doğrudan üzerine kurabilirsiniz."
           fi
