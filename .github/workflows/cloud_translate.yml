@@ -1,0 +1,133 @@
+name: TurkceYap Bulut Manga Ceviri
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Bulut is kimligi"
+        required: true
+        type: string
+      release_tag:
+        description: "Gecici Release etiketi"
+        required: true
+        type: string
+      src_lang:
+        description: "Kaynak dil (en, ko, ja, zh, auto)"
+        required: false
+        default: "en"
+        type: string
+      font_style:
+        description: "Font stili (0..4)"
+        required: false
+        default: "0"
+        type: string
+      font_scale:
+        description: "Font olcegi (0..2)"
+        required: false
+        default: "1"
+        type: string
+      format_mode:
+        description: "Format modu (0=Manhwa, 1=Manga)"
+        required: false
+        default: "0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  cloud_translate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Depoyu indir (sig klon)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Kaynak ZIP icinden bulut motorunu cikar
+        run: |
+          set -e
+          if [ -f "turkceyap.zip" ]; then
+            rm -rf _cloud_src
+            mkdir -p _cloud_src
+            unzip -q -o "turkceyap.zip" -d _cloud_src
+          elif [ -f "tools/cloud_manga_worker.py" ]; then
+            ln -s "$(pwd)" _cloud_src
+          else
+            echo "turkceyap.zip veya tools/cloud_manga_worker.py bulunamadi!"
+            exit 1
+          fi
+
+      - name: Python 3.11 kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: JDK 17 kur (Java kural koprusu icin)
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Bulut fontlari ve RapidOCR modellerini onbellekle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/turkceyap_fonts
+            ~/.cache/pip
+          key: turkceyap-cloud-v1-${{ runner.os }}
+
+      - name: Python OCR + OpenCV paketlerini kur
+        run: |
+          pip install --quiet --upgrade pip
+          pip install --quiet rapidocr-onnxruntime opencv-python-headless Pillow numpy requests
+
+      - name: TurkceYap Java yazim/deyim/koruma siniflarini derle
+        run: |
+          set -e
+          mkdir -p _cloud_java_out
+          javac -encoding UTF-8 -d _cloud_java_out \
+            _cloud_src/app/src/main/java/com/turkceyap/rt/TrOcrSpellCorrector.java \
+            _cloud_src/app/src/main/java/com/turkceyap/rt/TrNaturalTurkishArchive.java \
+            _cloud_src/app/src/main/java/com/turkceyap/rt/TrTextPolisher.java \
+            _cloud_src/app/src/main/java/com/turkceyap/rt/manga/translate/MangaPreNormalizer.java \
+            _cloud_src/app/src/main/java/com/turkceyap/rt/manga/translate/MangaPostGuard.java \
+            _cloud_src/tools/CloudTextRulesCli.java
+
+      - name: Girdi paketini indir
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          JOB_ID="${{ inputs.job_id }}"
+          TAG="${{ inputs.release_tag }}"
+          gh release download "$TAG" --pattern "job_${JOB_ID}_in.zip" --dir . --clobber
+          ls -lh "job_${JOB_ID}_in.zip"
+
+      - name: Bulutta RapidOCR + Chrome Ceviri + OpenCV Inpainting Calistir
+        run: |
+          set -e
+          JOB_ID="${{ inputs.job_id }}"
+          python3 _cloud_src/tools/cloud_manga_worker.py \
+            --input "job_${JOB_ID}_in.zip" \
+            --output "job_${JOB_ID}_out.zip" \
+            --java-cp "_cloud_java_out" \
+            --fonts-dir "$HOME/.cache/turkceyap_fonts" \
+            --src-lang "${{ inputs.src_lang }}" \
+            --font-style "${{ inputs.font_style }}" \
+            --font-scale "${{ inputs.font_scale }}" \
+            --format-mode "${{ inputs.format_mode }}" \
+            --workers 4
+          ls -lh "job_${JOB_ID}_out.zip"
+
+      - name: Sonuc paketini yukle ve gecici girdiyi temizle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          JOB_ID="${{ inputs.job_id }}"
+          TAG="${{ inputs.release_tag }}"
+          gh release upload "$TAG" "job_${JOB_ID}_out.zip" --clobber
+          gh release delete-asset "$TAG" "job_${JOB_ID}_in.zip" --yes || true
