@@ -1,4 +1,4 @@
-# cloud-wf-v2
+# cloud-wf-v3
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -77,8 +77,9 @@ jobs:
           path: |
             ~/.cache/turkceyap_fonts
             ~/.cache/pip
-          key: turkceyap-cloud-v2-${{ runner.os }}
+          key: turkceyap-cloud-v3-${{ runner.os }}
           restore-keys: |
+            turkceyap-cloud-v3-
             turkceyap-cloud-v2-
 
       - name: Python OCR + OpenCV paketlerini kur
@@ -91,6 +92,7 @@ jobs:
           set -e
           mkdir -p _cloud_java_out
           javac -encoding UTF-8 -d _cloud_java_out \
+            _cloud_src/tools/cloud_stubs/com/turkceyap/rt/TrEntityMemory.java \
             _cloud_src/app/src/main/java/com/turkceyap/rt/TrOcrSpellCorrector.java \
             _cloud_src/app/src/main/java/com/turkceyap/rt/TrNaturalTurkishArchive.java \
             _cloud_src/app/src/main/java/com/turkceyap/rt/TrTextPolisher.java \
