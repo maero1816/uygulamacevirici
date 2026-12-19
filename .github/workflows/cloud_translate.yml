@@ -1,4 +1,4 @@
-# cloud-wf-v7
+# cloud-wf-v8
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -49,11 +49,12 @@ jobs:
         id: calc
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -e
           JOB_ID="${{ inputs.job_id }}"
           TAG="${{ inputs.release_tag }}"
-          gh release download "$TAG" --pattern "job_${JOB_ID}_in.zip" --dir . --clobber
+          gh release download "$TAG" --repo "$GH_REPO" --pattern "job_${JOB_ID}_in.zip" --dir . --clobber
           python3 - "job_${JOB_ID}_in.zip" <<'PYEOF' >> "$GITHUB_OUTPUT"
           import json, sys, zipfile
           with zipfile.ZipFile(sys.argv[1], "r") as z:
@@ -144,11 +145,20 @@ jobs:
       - name: Girdi paketini indir
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -e
           JOB_ID="${{ inputs.job_id }}"
           TAG="${{ inputs.release_tag }}"
-          gh release download "$TAG" --pattern "job_${JOB_ID}_in.zip" --dir . --clobber
+          for attempt in 1 2 3; do
+            if gh release download "$TAG" --repo "$GH_REPO" --pattern "job_${JOB_ID}_in.zip" --dir . --clobber; then
+              break
+            fi
+            if [ "$attempt" = "3" ]; then
+              exit 1
+            fi
+            sleep $((attempt * 2))
+          done
 
       - name: Paralel Parca Cevirisi (Sunucu ${{ matrix.shard }} / ${{ needs.plan.outputs.num_shards }})
         env:
@@ -184,6 +194,7 @@ jobs:
       - name: Parca sonucunu yukle (cakisma korumali)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -e
           JOB_ID="${{ inputs.job_id }}"
@@ -195,7 +206,7 @@ jobs:
             OUT_NAME="job_${JOB_ID}_out.zip"
           fi
           for attempt in 1 2 3 4; do
-            if gh release upload "$TAG" "$OUT_NAME" --clobber; then
+            if gh release upload "$TAG" "$OUT_NAME" --repo "$GH_REPO" --clobber; then
               break
             fi
             if [ "$attempt" = "4" ]; then
@@ -204,7 +215,7 @@ jobs:
             sleep $(( (RANDOM % 4) + attempt * 2 ))
           done
           if [ "$NUM_SHARDS" = "1" ]; then
-            gh release delete-asset "$TAG" "job_${JOB_ID}_in.zip" --yes || true
+            gh release delete-asset "$TAG" "job_${JOB_ID}_in.zip" --repo "$GH_REPO" --yes || true
           fi
 
   merge:
@@ -216,13 +227,14 @@ jobs:
       - name: Tum paralel parcalari tek .tpatch paketinde birlestir ve temizle
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -e
           JOB_ID="${{ inputs.job_id }}"
           TAG="${{ inputs.release_tag }}"
           NUM_SHARDS="${{ needs.plan.outputs.num_shards }}"
           mkdir -p _parts
-          gh release download "$TAG" --pattern "job_${JOB_ID}_part_*.zip" --dir _parts --clobber
+          gh release download "$TAG" --repo "$GH_REPO" --pattern "job_${JOB_ID}_part_*.zip" --dir _parts --clobber
           python3 - "$JOB_ID" "$NUM_SHARDS" <<'PYEOF'
           import json, os, sys, zipfile
           job_id = sys.argv[1]
@@ -251,8 +263,8 @@ jobs:
           print(f"[MERGE] {num_shards} paralel sunucu -> {len(merged_pages)} sayfa birlestirildi: {out_name}")
           PYEOF
           ls -lh "job_${JOB_ID}_out.zip"
-          gh release upload "$TAG" "job_${JOB_ID}_out.zip" --clobber
-          gh release delete-asset "$TAG" "job_${JOB_ID}_in.zip" --yes || true
+          gh release upload "$TAG" "job_${JOB_ID}_out.zip" --repo "$GH_REPO" --clobber
+          gh release delete-asset "$TAG" "job_${JOB_ID}_in.zip" --repo "$GH_REPO" --yes || true
           for sid in $(seq 0 $((NUM_SHARDS - 1))); do
-            gh release delete-asset "$TAG" "job_${JOB_ID}_part_${sid}.zip" --yes || true
+            gh release delete-asset "$TAG" "job_${JOB_ID}_part_${sid}.zip" --repo "$GH_REPO" --yes || true
           done
