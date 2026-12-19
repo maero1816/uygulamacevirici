@@ -1,4 +1,4 @@
-# cloud-wf-v8
+# cloud-wf-v10
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -119,8 +119,9 @@ jobs:
           path: |
             ~/.cache/turkceyap_fonts
             ~/.cache/pip
-          key: turkceyap-cloud-v6-${{ runner.os }}
+          key: turkceyap-cloud-v7-${{ runner.os }}
           restore-keys: |
+            turkceyap-cloud-v7-
             turkceyap-cloud-v6-
             turkceyap-cloud-v4-
 
@@ -190,6 +191,21 @@ jobs:
             --num-shards "$NUM_SHARDS" \
             --workers 2
           ls -lh "$OUT_NAME"
+          if [ "$NUM_SHARDS" = "1" ]; then
+            unzip -p "$OUT_NAME" cloud_report.txt > cloud_report.txt || true
+            if [ -s cloud_report.txt ]; then
+              head -n 45 cloud_report.txt >> "$GITHUB_STEP_SUMMARY" || true
+            fi
+          fi
+
+      - name: Tek-sunucu tani raporunu Artifact olarak yukle
+        if: ${{ needs.plan.outputs.num_shards == '1' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: turkceyap-bulut-raporu-${{ inputs.job_id }}
+          path: cloud_report.txt
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Parca sonucunu yukle (cakisma korumali)
         env:
@@ -224,7 +240,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Tum paralel parcalari tek .tpatch paketinde birlestir ve temizle
+      - name: Tum paralel parcalari ve bulut tani raporunu tek pakette birlestir
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -236,23 +252,40 @@ jobs:
           mkdir -p _parts
           gh release download "$TAG" --repo "$GH_REPO" --pattern "job_${JOB_ID}_part_*.zip" --dir _parts --clobber
           python3 - "$JOB_ID" "$NUM_SHARDS" <<'PYEOF'
-          import json, os, sys, zipfile
+          import json, os, re, sys, zipfile
           job_id = sys.argv[1]
           num_shards = int(sys.argv[2])
           merged_pages = []
+          shard_diags = []
           out_name = f"job_{job_id}_out.zip"
+
+          def looks_en(src, tr):
+              sw = [w.lower() for w in re.findall(r"[A-Za-z']{3,}", src or "")]
+              tw = [w.lower() for w in re.findall(r"[A-Za-z']{3,}", tr or "")]
+              if len(sw) < 2 or not tw:
+                  return False
+              com = sum(1 for w in tw if w in set(sw))
+              return (com / float(len(tw))) >= 0.72 and not re.search(r"[\u00e7\u011f\u0131\u0130\u00f6\u015f\u00fc\u00c7\u011e\u00d6\u015e\u00dc]", tr or "")
+
           with zipfile.ZipFile(out_name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
               for sid in range(num_shards):
                   pzip = os.path.join("_parts", f"job_{job_id}_part_{sid}.zip")
                   if not os.path.isfile(pzip):
                       raise RuntimeError(f"Eksik parca: {pzip}")
                   with zipfile.ZipFile(pzip, "r") as zin:
+                      names = set(zin.namelist())
                       res = json.loads(zin.read("results.json").decode("utf-8"))
                       for pg in res.get("pages", []):
                           merged_pages.append(pg)
                           pf = pg.get("patchFile") or ""
-                          if pf and pf in zin.namelist():
+                          if pf and pf in names:
                               zout.writestr(pf, zin.read(pf))
+                      if "cloud_diag.json" in names:
+                          try:
+                              shard_diags.append(json.loads(zin.read("cloud_diag.json").decode("utf-8")))
+                          except Exception:
+                              pass
+
               merged_pages.sort(key=lambda p: int(p.get("idx", 0)))
               for pg in merged_pages:
                   pg.pop("idx", None)
@@ -260,11 +293,153 @@ jobs:
                   "jobId": job_id,
                   "pages": merged_pages,
               }, ensure_ascii=False))
-          print(f"[MERGE] {num_shards} paralel sunucu -> {len(merged_pages)} sayfa birlestirildi: {out_name}")
+
+              # Birlesik Bulut Tani Raporu (cloud_report.txt + cloud_diag.json)
+              all_dpages = []
+              locked_set = set()
+              total_seams = 0
+              total_inpaint = 0
+              max_sec = 0.0
+              settings_str = ""
+              for sd in shard_diags:
+                  max_sec = max(max_sec, float(sd.get("elapsedSec", 0.0)))
+                  total_seams += int(sd.get("seamCount", 0))
+                  total_inpaint += int(sd.get("inpaintCalls", 0))
+                  if not settings_str and sd.get("settings"):
+                      settings_str = str(sd["settings"])
+                  for nm in sd.get("lockedNames", []):
+                      locked_set.add(str(nm))
+                  all_dpages.extend(sd.get("pages", []))
+              all_dpages.sort(key=lambda p: int(p.get("idx", 0)))
+
+              total_bubs = sum(len(p.get("bubbles", [])) for p in all_dpages)
+              total_drops = sum(len(p.get("dropped", [])) for p in all_dpages)
+              chapters = sorted({int(p.get("chIdx", 0)) for p in all_dpages})
+
+              anomalies = []
+              infos = []
+              for p in all_dpages:
+                  pidx = int(p.get("idx", 0))
+                  ptag = f"P#{pidx:02d}"
+                  bubs = p.get("bubbles", [])
+                  drops = p.get("dropped", [])
+                  if len(bubs) == 0 and int(p.get("slices", 0)) > 0:
+                      anomalies.append(f"[WARN:ZERO_BUB]    {ptag} | 0 balon (slices={p.get('slices',0)}, drop={len(drops)}) key={p.get('shortKey','')}")
+                  for r4 in p.get("p4_rescues", []):
+                      infos.append(f"[INFO:P4_RESCUE]   {ptag} | {r4.get('rect')} \"{r4.get('text','')}\" (conf={r4.get('conf')})")
+                  for sf in p.get("space_fixes", []):
+                      infos.append(f"[INFO:SPACE_FIX]   {ptag} | \"{sf.get('before','')}\" -> \"{sf.get('after','')}\"")
+                  for bi, b in enumerate(bubs, 1):
+                      btag = f"{ptag} B#{bi}"
+                      src = b.get("src", "")
+                      tr = b.get("tr", "")
+                      rd = b.get("rdiag") or {}
+                      if b.get("skipped_same"):
+                          anomalies.append(f"[WARN:SAME_TR]     {btag} | Ceviri orijinalle ayni kaldi (atlandi!): \"{src[:70]}\"")
+                      elif looks_en(src, tr):
+                          anomalies.append(f"[WARN:STILL_EN]    {btag} | Hala Ingilizce gorunuyor: \"{src[:45]}\" -> \"{tr[:45]}\"")
+                      if b.get("in_bub") and rd.get("closed_fail"):
+                          anomalies.append(f"[WARN:CLOSED_FAIL] {btag} | in_bub=1 ama kapali maske dustu ({rd.get('closed_fail')}) \"{src[:45]}\"")
+                      t_sz = float(rd.get("target_sz") or 0.0)
+                      d_sz = float(rd.get("draw_sz") or 0.0)
+                      if t_sz > 10.0 and d_sz > 0.0 and (d_sz / t_sz) < 0.72:
+                          anomalies.append(f"[WARN:FONT_SHRUNK] {btag} | hedef={t_sz:.0f}px -> cizilen={d_sz:.0f}px ({d_sz/t_sz:.2f}x, {rd.get('lines',0)}L) \"{tr[:45]}\"")
+
+              lines = [
+                  "=" * 72,
+                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v12 • v120)",
+                  f"Is: {job_id} | Sayfa: {len(all_dpages)} | Bolum: {len(chapters)} | Balon: {total_bubs} | Dikis: {total_seams} | Drop: {total_drops}",
+                  f"Ayarlar: {settings_str} | Paralel Sunucu: {num_shards} | Inpaint: {total_inpaint} | Max Sure: {max_sec:.1f}s",
+              ]
+              if locked_set:
+                  lines.append(f"Kilitli Ozel Isimler ({len(locked_set)}): {', '.join(sorted(locked_set)[:30])}")
+              lines.append("=" * 72)
+              lines.append("")
+              lines.append(f"--- OTOMATIK ANOMALI OZETI ({len(anomalies)} uyari, {len(infos)} bilgi) ---")
+              if not anomalies:
+                  lines.append("  (Otomatik anomali tespit edilmedi!)")
+              else:
+                  for a in anomalies[:120]:
+                      lines.append("  " + a)
+                  if len(anomalies) > 120:
+                      lines.append(f"  ... (+{len(anomalies) - 120} ek uyari)")
+              for inf in infos[:60]:
+                  lines.append("  " + inf)
+              lines.append("")
+              lines.append("--- SAYFA VE BALON DETAYLARI ---")
+              for p in all_dpages:
+                  pidx = int(p.get("idx", 0))
+                  ch = int(p.get("chIdx", 0)) + 1
+                  bubs = p.get("bubbles", [])
+                  drops = p.get("dropped", [])
+                  lines.append(
+                      f"=== P#{pidx:02d} (Ch{ch}) {p.get('w',0)}x{p.get('h',0)} | key={p.get('shortKey','')} "
+                      f"| ocr={p.get('ocrMs',0)}ms | dilim={p.get('slices',0)} | darkInv={p.get('dark_inv_ran',0)} "
+                      f"| p4={p.get('p4_crops',0)}/{len(p.get('p4_rescues',[]))} | b={len(bubs)} | drop={len(drops)} ==="
+                  )
+                  for d in drops:
+                      lines.append(
+                          f"  DROP[{d.get('reason','')}] conf={d.get('conf',0)} in_bub={int(bool(d.get('in_bub')))} "
+                          f"{d.get('rect',[])} \"{d.get('text','')}\""
+                      )
+                  for bi, b in enumerate(bubs, 1):
+                      rd = b.get("rdiag") or {}
+                      mode = rd.get("mode", "SKIPPED" if b.get("skipped_same") else "NO_PATCH")
+                      c_fail = f" fail={rd['closed_fail']}" if rd.get("closed_fail") else ""
+                      ov = f" ov={rd['overhang']}" if rd.get("overhang") else ""
+                      lnk = f" link={b['linked']}" if b.get("linked") else ""
+                      tk = f" typo={rd['typo']}" if rd.get("typo") else ""
+                      acc_s = f" acc={tuple(rd['accent_rgb'])}:{rd.get('accent_phrases', [])}" if rd.get("accent_rgb") else ""
+                      bg = tuple(rd.get("bg_rgb", [0, 0, 0]))
+                      ink = tuple(rd.get("ink_rgb", [0, 0, 0]))
+                      lines.append(
+                          f"  B#{bi} {b.get('rect',[])} {mode}{c_fail}{ov}{lnk}{tk}{acc_s} | bg={bg} ink={ink} outl={int(bool(rd.get('outline')))} "
+                          f"| cap={rd.get('orig_cap',0)}->sz={rd.get('draw_sz',0)}({rd.get('font','-')},w{rd.get('weight',0)},"
+                          f"{'B' if rd.get('bold') else ''}{'I' if rd.get('italic') else ''},{rd.get('lines',0)}L,{rd.get('fit','-')}) "
+                          f"{rd.get('webp_kb',0)}KB"
+                      )
+                      src = b.get("src", "")
+                      mt_in = b.get("mt_in", "")
+                      raw_tr = b.get("raw_tr", "")
+                      tr = b.get("tr", "")
+                      lines.append(f"      OCR : {src}")
+                      if mt_in and mt_in.strip().lower() != src.strip().lower():
+                          lines.append(f"      MT  : {mt_in}")
+                      if raw_tr and raw_tr.strip() != tr.strip():
+                          lines.append(f"      RAW : {raw_tr}")
+                      lines.append(f"      TR  : {tr}")
+
+              report_txt = "\n".join(lines) + "\n"
+              with open("cloud_report.txt", "w", encoding="utf-8") as rf:
+                  rf.write(report_txt)
+              zout.writestr("cloud_report.txt", report_txt.encode("utf-8"))
+              zout.writestr("cloud_diag.json", json.dumps({
+                  "jobId": job_id,
+                  "numShards": num_shards,
+                  "lockedNames": sorted(locked_set),
+                  "pages": all_dpages,
+              }, ensure_ascii=False).encode("utf-8"))
+
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as sf_out:
+                      sf_out.write(f"### TurkceYap Bulut Tani Raporu (`#{job_id}`)\n")
+                      sf_out.write(f"- **Sayfa:** {len(all_dpages)} | **Bolum:** {len(chapters)} | **Balon:** {total_bubs} | **Anomali:** {len(anomalies)} | **Max Sure:** {max_sec:.1f}s\n")
+                      if anomalies:
+                          sf_out.write("\n```text\n" + "\n".join(anomalies[:30]) + "\n```\n")
+          print(f"[MERGE] {num_shards} paralel sunucu -> {len(merged_pages)} sayfa + cloud_report.txt ({os.path.getsize('cloud_report.txt')} B) birlestirildi: {out_name}")
           PYEOF
-          ls -lh "job_${JOB_ID}_out.zip"
+          ls -lh "job_${JOB_ID}_out.zip" "cloud_report.txt"
           gh release upload "$TAG" "job_${JOB_ID}_out.zip" --repo "$GH_REPO" --clobber
           gh release delete-asset "$TAG" "job_${JOB_ID}_in.zip" --repo "$GH_REPO" --yes || true
           for sid in $(seq 0 $((NUM_SHARDS - 1))); do
             gh release delete-asset "$TAG" "job_${JOB_ID}_part_${sid}.zip" --repo "$GH_REPO" --yes || true
           done
+
+      - name: Bulut tani raporunu Artifact olarak yukle (7 gun)
+        uses: actions/upload-artifact@v4
+        with:
+          name: turkceyap-bulut-raporu-${{ inputs.job_id }}
+          path: cloud_report.txt
+          retention-days: 7
+          if-no-files-found: ignore
