@@ -1,4 +1,4 @@
-# cloud-wf-v3
+# cloud-wf-v4
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -71,21 +71,36 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Bulut fontlari ve pip paketlerini onbellekle
+      - name: Bulut fontlari, LaMa AI modeli ve pip paketlerini onbellekle
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/turkceyap_fonts
+            ~/.cache/turkceyap_models
             ~/.cache/pip
-          key: turkceyap-cloud-v3-${{ runner.os }}
+          key: turkceyap-cloud-v4-${{ runner.os }}
           restore-keys: |
+            turkceyap-cloud-v4-
             turkceyap-cloud-v3-
-            turkceyap-cloud-v2-
 
-      - name: Python OCR + OpenCV paketlerini kur
+      - name: Python OCR + OpenCV + ONNX paketlerini kur
         run: |
           pip install --quiet --upgrade pip
           pip install --quiet rapidocr-onnxruntime opencv-python-headless Pillow numpy requests
+
+      - name: LaMa AI Inpainting ONNX modelini hazirla (istege bagli, 1 kez iner)
+        run: |
+          mkdir -p "$HOME/.cache/turkceyap_models"
+          MODEL="$HOME/.cache/turkceyap_models/lama_fp32.onnx"
+          if [ ! -f "$MODEL" ] || [ "$(stat -c%s "$MODEL" 2>/dev/null || echo 0)" -lt 50000000 ]; then
+            echo "LaMa AI Inpainting ONNX indiriliyor..."
+            curl -fL --retry 2 --max-time 75 \
+              -o "$MODEL.tmp" \
+              "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx" \
+              && mv "$MODEL.tmp" "$MODEL" \
+              || { rm -f "$MODEL.tmp"; echo "LaMa indirilemedi, hibrit Telea+NS inpainting kullanilacak."; }
+          fi
+          ls -lh "$MODEL" 2>/dev/null || true
 
       - name: TurkceYap Java yazim/deyim/koruma siniflarini derle
         run: |
@@ -110,7 +125,7 @@ jobs:
           gh release download "$TAG" --pattern "job_${JOB_ID}_in.zip" --dir . --clobber
           ls -lh "job_${JOB_ID}_in.zip"
 
-      - name: Bulutta RapidOCR + Chrome Ceviri + OpenCV Inpainting Calistir
+      - name: Bulutta Studio OCR + Chrome Neural + LaMa AI Inpainting Calistir
         run: |
           set -e
           JOB_ID="${{ inputs.job_id }}"
@@ -119,6 +134,7 @@ jobs:
             --output "job_${JOB_ID}_out.zip" \
             --java-cp "_cloud_java_out" \
             --fonts-dir "$HOME/.cache/turkceyap_fonts" \
+            --lama-model "$HOME/.cache/turkceyap_models/lama_fp32.onnx" \
             --src-lang "${{ inputs.src_lang }}" \
             --font-style "${{ inputs.font_style }}" \
             --font-scale "${{ inputs.font_scale }}" \
