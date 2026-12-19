@@ -1,3 +1,4 @@
+# cloud-wf-v2
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -63,7 +64,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: 'pip'
 
       - name: JDK 17 kur (Java kural koprusu icin)
         uses: actions/setup-java@v4
@@ -71,13 +71,15 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Bulut fontlari ve RapidOCR modellerini onbellekle
+      - name: Bulut fontlari ve pip paketlerini onbellekle
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/turkceyap_fonts
             ~/.cache/pip
-          key: turkceyap-cloud-v1-${{ runner.os }}
+          key: turkceyap-cloud-v2-${{ runner.os }}
+          restore-keys: |
+            turkceyap-cloud-v2-
 
       - name: Python OCR + OpenCV paketlerini kur
         run: |
