@@ -1,4 +1,4 @@
-# cloud-wf-v6
+# cloud-wf-v7
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -37,9 +37,50 @@ permissions:
   contents: write
 
 jobs:
-  cloud_translate:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.calc.outputs.shards }}
+      num_shards: ${{ steps.calc.outputs.num_shards }}
+      total_pages: ${{ steps.calc.outputs.total_pages }}
+    steps:
+      - name: Sayfa sayisini olc ve paralel sunucu sayisini belirle
+        id: calc
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          JOB_ID="${{ inputs.job_id }}"
+          TAG="${{ inputs.release_tag }}"
+          gh release download "$TAG" --pattern "job_${JOB_ID}_in.zip" --dir . --clobber
+          python3 - "job_${JOB_ID}_in.zip" <<'PYEOF' >> "$GITHUB_OUTPUT"
+          import json, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "r") as z:
+              m = json.loads(z.read("manifest.json").decode("utf-8"))
+          n = len(m.get("pages", []))
+          if n <= 10:
+              k = 1
+          elif n <= 22:
+              k = 2
+          elif n <= 40:
+              k = 4
+          else:
+              k = 6
+          print(f"total_pages={n}")
+          print(f"num_shards={k}")
+          print(f"shards={json.dumps(list(range(k)))}")
+          PYEOF
+          cat "$GITHUB_OUTPUT"
+
+  worker:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
     steps:
       - name: Depoyu indir (sig klon)
         uses: actions/checkout@v4
@@ -81,7 +122,6 @@ jobs:
           restore-keys: |
             turkceyap-cloud-v6-
             turkceyap-cloud-v4-
-            turkceyap-cloud-v3-
 
       - name: Python OCR + OpenCV paketlerini kur
         run: |
@@ -109,9 +149,8 @@ jobs:
           JOB_ID="${{ inputs.job_id }}"
           TAG="${{ inputs.release_tag }}"
           gh release download "$TAG" --pattern "job_${JOB_ID}_in.zip" --dir . --clobber
-          ls -lh "job_${JOB_ID}_in.zip"
 
-      - name: Bulutta Studio OCR + Chrome Neural + 1080p Editleme Calistir
+      - name: Paralel Parca Cevirisi (Sunucu ${{ matrix.shard }} / ${{ needs.plan.outputs.num_shards }})
         env:
           PYTHONUNBUFFERED: "1"
           OMP_NUM_THREADS: "1"
@@ -122,24 +161,98 @@ jobs:
         run: |
           set -e
           JOB_ID="${{ inputs.job_id }}"
+          SHARD="${{ matrix.shard }}"
+          NUM_SHARDS="${{ needs.plan.outputs.num_shards }}"
+          OUT_NAME="job_${JOB_ID}_part_${SHARD}.zip"
+          if [ "$NUM_SHARDS" = "1" ]; then
+            OUT_NAME="job_${JOB_ID}_out.zip"
+          fi
           python3 -u _cloud_src/tools/cloud_manga_worker.py \
             --input "job_${JOB_ID}_in.zip" \
-            --output "job_${JOB_ID}_out.zip" \
+            --output "$OUT_NAME" \
             --java-cp "_cloud_java_out" \
             --fonts-dir "$HOME/.cache/turkceyap_fonts" \
             --src-lang "${{ inputs.src_lang }}" \
             --font-style "${{ inputs.font_style }}" \
             --font-scale "${{ inputs.font_scale }}" \
             --format-mode "${{ inputs.format_mode }}" \
-            --workers 4
-          ls -lh "job_${JOB_ID}_out.zip"
+            --shard-id "$SHARD" \
+            --num-shards "$NUM_SHARDS" \
+            --workers 2
+          ls -lh "$OUT_NAME"
 
-      - name: Sonuc paketini yukle ve gecici girdiyi temizle
+      - name: Parca sonucunu yukle (cakisma korumali)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
           JOB_ID="${{ inputs.job_id }}"
           TAG="${{ inputs.release_tag }}"
+          SHARD="${{ matrix.shard }}"
+          NUM_SHARDS="${{ needs.plan.outputs.num_shards }}"
+          OUT_NAME="job_${JOB_ID}_part_${SHARD}.zip"
+          if [ "$NUM_SHARDS" = "1" ]; then
+            OUT_NAME="job_${JOB_ID}_out.zip"
+          fi
+          for attempt in 1 2 3 4; do
+            if gh release upload "$TAG" "$OUT_NAME" --clobber; then
+              break
+            fi
+            if [ "$attempt" = "4" ]; then
+              exit 1
+            fi
+            sleep $(( (RANDOM % 4) + attempt * 2 ))
+          done
+          if [ "$NUM_SHARDS" = "1" ]; then
+            gh release delete-asset "$TAG" "job_${JOB_ID}_in.zip" --yes || true
+          fi
+
+  merge:
+    needs: [plan, worker]
+    if: ${{ needs.plan.outputs.num_shards != '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Tum paralel parcalari tek .tpatch paketinde birlestir ve temizle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          JOB_ID="${{ inputs.job_id }}"
+          TAG="${{ inputs.release_tag }}"
+          NUM_SHARDS="${{ needs.plan.outputs.num_shards }}"
+          mkdir -p _parts
+          gh release download "$TAG" --pattern "job_${JOB_ID}_part_*.zip" --dir _parts --clobber
+          python3 - "$JOB_ID" "$NUM_SHARDS" <<'PYEOF'
+          import json, os, sys, zipfile
+          job_id = sys.argv[1]
+          num_shards = int(sys.argv[2])
+          merged_pages = []
+          out_name = f"job_{job_id}_out.zip"
+          with zipfile.ZipFile(out_name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
+              for sid in range(num_shards):
+                  pzip = os.path.join("_parts", f"job_{job_id}_part_{sid}.zip")
+                  if not os.path.isfile(pzip):
+                      raise RuntimeError(f"Eksik parca: {pzip}")
+                  with zipfile.ZipFile(pzip, "r") as zin:
+                      res = json.loads(zin.read("results.json").decode("utf-8"))
+                      for pg in res.get("pages", []):
+                          merged_pages.append(pg)
+                          pf = pg.get("patchFile") or ""
+                          if pf and pf in zin.namelist():
+                              zout.writestr(pf, zin.read(pf))
+              merged_pages.sort(key=lambda p: int(p.get("idx", 0)))
+              for pg in merged_pages:
+                  pg.pop("idx", None)
+              zout.writestr("results.json", json.dumps({
+                  "jobId": job_id,
+                  "pages": merged_pages,
+              }, ensure_ascii=False))
+          print(f"[MERGE] {num_shards} paralel sunucu -> {len(merged_pages)} sayfa birlestirildi: {out_name}")
+          PYEOF
+          ls -lh "job_${JOB_ID}_out.zip"
           gh release upload "$TAG" "job_${JOB_ID}_out.zip" --clobber
           gh release delete-asset "$TAG" "job_${JOB_ID}_in.zip" --yes || true
+          for sid in $(seq 0 $((NUM_SHARDS - 1))); do
+            gh release delete-asset "$TAG" "job_${JOB_ID}_part_${sid}.zip" --yes || true
+          done
