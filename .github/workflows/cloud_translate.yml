@@ -1,4 +1,4 @@
-# cloud-wf-v10
+# cloud-wf-v13
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -32,56 +32,28 @@ on:
         required: false
         default: "0"
         type: string
+      num_shards:
+        description: "Paralel sunucu sayisi (1..6)"
+        required: false
+        default: "1"
+        type: string
+      shards_json:
+        description: "Matris dizisi (orn. [0,1,2,3])"
+        required: false
+        default: "[0]"
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  plan:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      shards: ${{ steps.calc.outputs.shards }}
-      num_shards: ${{ steps.calc.outputs.num_shards }}
-      total_pages: ${{ steps.calc.outputs.total_pages }}
-    steps:
-      - name: Sayfa sayisini olc ve paralel sunucu sayisini belirle
-        id: calc
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -e
-          JOB_ID="${{ inputs.job_id }}"
-          TAG="${{ inputs.release_tag }}"
-          gh release download "$TAG" --repo "$GH_REPO" --pattern "job_${JOB_ID}_in.zip" --dir . --clobber
-          python3 - "job_${JOB_ID}_in.zip" <<'PYEOF' >> "$GITHUB_OUTPUT"
-          import json, sys, zipfile
-          with zipfile.ZipFile(sys.argv[1], "r") as z:
-              m = json.loads(z.read("manifest.json").decode("utf-8"))
-          n = len(m.get("pages", []))
-          if n <= 10:
-              k = 1
-          elif n <= 22:
-              k = 2
-          elif n <= 40:
-              k = 4
-          else:
-              k = 6
-          print(f"total_pages={n}")
-          print(f"num_shards={k}")
-          print(f"shards={json.dumps(list(range(k)))}")
-          PYEOF
-          cat "$GITHUB_OUTPUT"
-
   worker:
-    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: true
       matrix:
-        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+        shard: ${{ fromJson(inputs.shards_json) }}
     steps:
       - name: Depoyu indir (sig klon)
         uses: actions/checkout@v4
@@ -113,22 +85,27 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Bulut fontlari ve pip paketlerini onbellekle
+      - name: Hazir Python ortami ve fontlari onbellekle (0-pip kurulum!)
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/turkceyap_fonts
-            ~/.cache/pip
-          key: turkceyap-cloud-v7-${{ runner.os }}
+            ~/.cache/turkceyap_venv
+          key: turkceyap-cloud-v9-venv-${{ runner.os }}
           restore-keys: |
-            turkceyap-cloud-v7-
-            turkceyap-cloud-v6-
-            turkceyap-cloud-v4-
+            turkceyap-cloud-v9-venv-
+            turkceyap-cloud-v8-
 
-      - name: Python OCR + OpenCV paketlerini kur
+      - name: Python OCR + OpenCV sanal ortamini dogrula
         run: |
-          pip install --quiet --upgrade pip
-          pip install --quiet rapidocr-onnxruntime opencv-python-headless Pillow numpy requests
+          set -e
+          VENV="$HOME/.cache/turkceyap_venv"
+          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import rapidocr_onnxruntime, cv2, PIL, numpy, requests, wordninja" 2>/dev/null; then
+            rm -rf "$VENV"
+            python3 -m venv "$VENV"
+            "$VENV/bin/pip" install --quiet --no-cache-dir \
+              rapidocr-onnxruntime opencv-python-headless Pillow numpy requests wordninja
+          fi
 
       - name: TurkceYap Java yazim/deyim/koruma siniflarini derle
         run: |
@@ -161,7 +138,7 @@ jobs:
             sleep $((attempt * 2))
           done
 
-      - name: Paralel Parca Cevirisi (Sunucu ${{ matrix.shard }} / ${{ needs.plan.outputs.num_shards }})
+      - name: Paralel Parca Cevirisi (Sunucu ${{ matrix.shard }} / ${{ inputs.num_shards }})
         env:
           PYTHONUNBUFFERED: "1"
           OMP_NUM_THREADS: "1"
@@ -173,12 +150,12 @@ jobs:
           set -e
           JOB_ID="${{ inputs.job_id }}"
           SHARD="${{ matrix.shard }}"
-          NUM_SHARDS="${{ needs.plan.outputs.num_shards }}"
+          NUM_SHARDS="${{ inputs.num_shards }}"
           OUT_NAME="job_${JOB_ID}_part_${SHARD}.zip"
           if [ "$NUM_SHARDS" = "1" ]; then
             OUT_NAME="job_${JOB_ID}_out.zip"
           fi
-          python3 -u _cloud_src/tools/cloud_manga_worker.py \
+          "$HOME/.cache/turkceyap_venv/bin/python" -u _cloud_src/tools/cloud_manga_worker.py \
             --input "job_${JOB_ID}_in.zip" \
             --output "$OUT_NAME" \
             --java-cp "_cloud_java_out" \
@@ -199,7 +176,7 @@ jobs:
           fi
 
       - name: Tek-sunucu tani raporunu Artifact olarak yukle
-        if: ${{ needs.plan.outputs.num_shards == '1' }}
+        if: ${{ inputs.num_shards == '1' }}
         uses: actions/upload-artifact@v4
         with:
           name: turkceyap-bulut-raporu-${{ inputs.job_id }}
@@ -216,16 +193,16 @@ jobs:
           JOB_ID="${{ inputs.job_id }}"
           TAG="${{ inputs.release_tag }}"
           SHARD="${{ matrix.shard }}"
-          NUM_SHARDS="${{ needs.plan.outputs.num_shards }}"
+          NUM_SHARDS="${{ inputs.num_shards }}"
           OUT_NAME="job_${JOB_ID}_part_${SHARD}.zip"
           if [ "$NUM_SHARDS" = "1" ]; then
             OUT_NAME="job_${JOB_ID}_out.zip"
           fi
-          for attempt in 1 2 3 4; do
+          for attempt in 1 2 3 4 5; do
             if gh release upload "$TAG" "$OUT_NAME" --repo "$GH_REPO" --clobber; then
               break
             fi
-            if [ "$attempt" = "4" ]; then
+            if [ "$attempt" = "5" ]; then
               exit 1
             fi
             sleep $(( (RANDOM % 4) + attempt * 2 ))
@@ -235,8 +212,8 @@ jobs:
           fi
 
   merge:
-    needs: [plan, worker]
-    if: ${{ needs.plan.outputs.num_shards != '1' }}
+    needs: [worker]
+    if: ${{ inputs.num_shards != '1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -248,7 +225,7 @@ jobs:
           set -e
           JOB_ID="${{ inputs.job_id }}"
           TAG="${{ inputs.release_tag }}"
-          NUM_SHARDS="${{ needs.plan.outputs.num_shards }}"
+          NUM_SHARDS="${{ inputs.num_shards }}"
           mkdir -p _parts
           gh release download "$TAG" --repo "$GH_REPO" --pattern "job_${JOB_ID}_part_*.zip" --dir _parts --clobber
           python3 - "$JOB_ID" "$NUM_SHARDS" <<'PYEOF'
@@ -294,7 +271,6 @@ jobs:
                   "pages": merged_pages,
               }, ensure_ascii=False))
 
-              # Birlesik Bulut Tani Raporu (cloud_report.txt + cloud_diag.json)
               all_dpages = []
               locked_set = set()
               total_seams = 0
@@ -338,7 +314,7 @@ jobs:
                           anomalies.append(f"[WARN:SAME_TR]     {btag} | Ceviri orijinalle ayni kaldi (atlandi!): \"{src[:70]}\"")
                       elif looks_en(src, tr):
                           anomalies.append(f"[WARN:STILL_EN]    {btag} | Hala Ingilizce gorunuyor: \"{src[:45]}\" -> \"{tr[:45]}\"")
-                      if b.get("in_bub") and rd.get("closed_fail"):
+                      if b.get("in_bub") and rd.get("closed_fail") and not str(rd.get("mode", "")).startswith("OPEN_FLAT_FILL"):
                           anomalies.append(f"[WARN:CLOSED_FAIL] {btag} | in_bub=1 ama kapali maske dustu ({rd.get('closed_fail')}) \"{src[:45]}\"")
                       t_sz = float(rd.get("target_sz") or 0.0)
                       d_sz = float(rd.get("draw_sz") or 0.0)
@@ -347,7 +323,7 @@ jobs:
 
               lines = [
                   "=" * 72,
-                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v12 • v120)",
+                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v17 • v126)",
                   f"Is: {job_id} | Sayfa: {len(all_dpages)} | Bolum: {len(chapters)} | Balon: {total_bubs} | Dikis: {total_seams} | Drop: {total_drops}",
                   f"Ayarlar: {settings_str} | Paralel Sunucu: {num_shards} | Inpaint: {total_inpaint} | Max Sure: {max_sec:.1f}s",
               ]
