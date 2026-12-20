@@ -1,4 +1,4 @@
-# cloud-wf-v14
+# cloud-wf-v16
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -74,54 +74,20 @@ jobs:
             exit 1
           fi
 
-      - name: Python 3.11 kur
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: JDK 17 kur (Java kural koprusu icin)
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-
-      - name: Hazir Python ortami ve fontlari onbellekle (0-pip kurulum!)
+      - name: Python + ONNX modeller + fontlar + Java onbellegi (10GB cache!)
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/turkceyap_fonts
+            ~/.cache/turkceyap_models
+            ~/.cache/turkceyap_java_cache
             ~/.cache/turkceyap_venv
-          key: turkceyap-cloud-v10-venv-${{ runner.os }}
+          key: turkceyap-cloud-v12-pro-${{ runner.os }}
           restore-keys: |
-            turkceyap-cloud-v10-venv-
-            turkceyap-cloud-v9-venv-
-            turkceyap-cloud-v8-
+            turkceyap-cloud-v12-pro-
+            turkceyap-cloud-v11-syspy-
 
-      - name: Python OCR + OpenCV sanal ortamini dogrula
-        run: |
-          set -e
-          VENV="$HOME/.cache/turkceyap_venv"
-          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import rapidocr_onnxruntime, cv2, PIL, pillow_avif, numpy, requests, wordninja" 2>/dev/null; then
-            rm -rf "$VENV"
-            python3 -m venv "$VENV"
-            "$VENV/bin/pip" install --quiet --no-cache-dir \
-              rapidocr-onnxruntime opencv-python-headless Pillow pillow-avif-plugin numpy requests wordninja
-          fi
-
-      - name: TurkceYap Java yazim/deyim/koruma siniflarini derle
-        run: |
-          set -e
-          mkdir -p _cloud_java_out
-          javac -encoding UTF-8 -d _cloud_java_out \
-            _cloud_src/tools/cloud_stubs/com/turkceyap/rt/TrEntityMemory.java \
-            _cloud_src/app/src/main/java/com/turkceyap/rt/TrOcrSpellCorrector.java \
-            _cloud_src/app/src/main/java/com/turkceyap/rt/TrNaturalTurkishArchive.java \
-            _cloud_src/app/src/main/java/com/turkceyap/rt/TrTextPolisher.java \
-            _cloud_src/app/src/main/java/com/turkceyap/rt/manga/translate/MangaPreNormalizer.java \
-            _cloud_src/app/src/main/java/com/turkceyap/rt/manga/translate/MangaPostGuard.java \
-            _cloud_src/tools/CloudTextRulesCli.java
-
-      - name: Girdi paketini indir
+      - name: Ortami dogrula + Java onbellek + paket indirme (paralel!)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -129,15 +95,56 @@ jobs:
           set -e
           JOB_ID="${{ inputs.job_id }}"
           TAG="${{ inputs.release_tag }}"
-          for attempt in 1 2 3; do
-            if gh release download "$TAG" --repo "$GH_REPO" --pattern "job_${JOB_ID}_in.zip" --dir . --clobber; then
-              break
+          VENV="$HOME/.cache/turkceyap_venv"
+          JCACHE="$HOME/.cache/turkceyap_java_cache"
+          mkdir -p "$HOME/.cache/turkceyap_models" "$JCACHE"
+
+          # 1) Paket indirmeyi arka planda hemen baslat!
+          (
+            for attempt in 1 2 3; do
+              if gh release download "$TAG" --repo "$GH_REPO" --pattern "job_${JOB_ID}_in.zip" --dir . --clobber; then
+                exit 0
+              fi
+              sleep $((attempt * 2))
+            done
+            exit 1
+          ) &
+          DL_PID=$!
+
+          # 2) Java kural koprusunu hash kontrollu onbellekten yukle (degismediyse 0.05s!)
+          (
+            JFILES=(
+              _cloud_src/tools/cloud_stubs/com/turkceyap/rt/TrEntityMemory.java
+              _cloud_src/app/src/main/java/com/turkceyap/rt/TrOcrSpellCorrector.java
+              _cloud_src/app/src/main/java/com/turkceyap/rt/TrNaturalTurkishArchive.java
+              _cloud_src/app/src/main/java/com/turkceyap/rt/TrTextPolisher.java
+              _cloud_src/app/src/main/java/com/turkceyap/rt/manga/translate/MangaPreNormalizer.java
+              _cloud_src/app/src/main/java/com/turkceyap/rt/manga/translate/MangaPostGuard.java
+              _cloud_src/tools/CloudTextRulesCli.java
+            )
+            JHASH=$(sha256sum "${JFILES[@]}" | sha256sum | awk '{print $1}')
+            if [ -f "$JCACHE/hash.txt" ] && [ "$(cat "$JCACHE/hash.txt")" = "$JHASH" ] && [ -f "$JCACHE/classes/CloudTextRulesCli.class" ]; then
+              ln -sfn "$JCACHE/classes" _cloud_java_out
+            else
+              rm -rf "$JCACHE/classes" _cloud_java_out
+              mkdir -p "$JCACHE/classes"
+              javac -encoding UTF-8 -d "$JCACHE/classes" "${JFILES[@]}"
+              echo "$JHASH" > "$JCACHE/hash.txt"
+              ln -sfn "$JCACHE/classes" _cloud_java_out
             fi
-            if [ "$attempt" = "3" ]; then
-              exit 1
-            fi
-            sleep $((attempt * 2))
-          done
+          ) &
+          JAVAC_PID=$!
+
+          # 3) Onbellekteki Python sanal ortamini dogrula (eksikse tek seferde kurar)
+          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import rapidocr_onnxruntime, cv2, PIL, pillow_avif, numpy, requests, wordninja" 2>/dev/null; then
+            rm -rf "$VENV"
+            python3 -m venv "$VENV"
+            "$VENV/bin/pip" install --quiet --no-cache-dir \
+              rapidocr-onnxruntime opencv-python-headless Pillow pillow-avif-plugin numpy requests wordninja
+          fi
+
+          wait "$JAVAC_PID"
+          wait "$DL_PID"
 
       - name: Paralel Parca Cevirisi (Sunucu ${{ matrix.shard }} / ${{ inputs.num_shards }})
         env:
@@ -161,13 +168,14 @@ jobs:
             --output "$OUT_NAME" \
             --java-cp "_cloud_java_out" \
             --fonts-dir "$HOME/.cache/turkceyap_fonts" \
+            --models-dir "$HOME/.cache/turkceyap_models" \
             --src-lang "${{ inputs.src_lang }}" \
             --font-style "${{ inputs.font_style }}" \
             --font-scale "${{ inputs.font_scale }}" \
             --format-mode "${{ inputs.format_mode }}" \
             --shard-id "$SHARD" \
             --num-shards "$NUM_SHARDS" \
-            --workers 2
+            --workers 0
           ls -lh "$OUT_NAME"
           if [ "$NUM_SHARDS" = "1" ]; then
             unzip -p "$OUT_NAME" cloud_report.txt > cloud_report.txt || true
@@ -324,9 +332,10 @@ jobs:
 
               lines = [
                   "=" * 72,
-                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v18 • v127)",
+                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v22 • v131)",
                   f"Is: {job_id} | Sayfa: {len(all_dpages)} | Bolum: {len(chapters)} | Balon: {total_bubs} | Dikis: {total_seams} | Drop: {total_drops}",
                   f"Ayarlar: {settings_str} | Paralel Sunucu: {num_shards} | Inpaint: {total_inpaint} | Max Sure: {max_sec:.1f}s",
+                  f"Motor: {next((str(sd.get('engineInfo','')) for sd in shard_diags if sd.get('engineInfo')), 'RapidOCR+Studio')}",
               ]
               if locked_set:
                   lines.append(f"Kilitli Ozel Isimler ({len(locked_set)}): {', '.join(sorted(locked_set)[:30])}")
