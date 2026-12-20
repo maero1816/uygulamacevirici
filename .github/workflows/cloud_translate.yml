@@ -1,4 +1,4 @@
-# cloud-wf-v13
+# cloud-wf-v14
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -91,8 +91,9 @@ jobs:
           path: |
             ~/.cache/turkceyap_fonts
             ~/.cache/turkceyap_venv
-          key: turkceyap-cloud-v9-venv-${{ runner.os }}
+          key: turkceyap-cloud-v10-venv-${{ runner.os }}
           restore-keys: |
+            turkceyap-cloud-v10-venv-
             turkceyap-cloud-v9-venv-
             turkceyap-cloud-v8-
 
@@ -100,11 +101,11 @@ jobs:
         run: |
           set -e
           VENV="$HOME/.cache/turkceyap_venv"
-          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import rapidocr_onnxruntime, cv2, PIL, numpy, requests, wordninja" 2>/dev/null; then
+          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import rapidocr_onnxruntime, cv2, PIL, pillow_avif, numpy, requests, wordninja" 2>/dev/null; then
             rm -rf "$VENV"
             python3 -m venv "$VENV"
             "$VENV/bin/pip" install --quiet --no-cache-dir \
-              rapidocr-onnxruntime opencv-python-headless Pillow numpy requests wordninja
+              rapidocr-onnxruntime opencv-python-headless Pillow pillow-avif-plugin numpy requests wordninja
           fi
 
       - name: TurkceYap Java yazim/deyim/koruma siniflarini derle
@@ -323,7 +324,7 @@ jobs:
 
               lines = [
                   "=" * 72,
-                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v17 • v126)",
+                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v18 • v127)",
                   f"Is: {job_id} | Sayfa: {len(all_dpages)} | Bolum: {len(chapters)} | Balon: {total_bubs} | Dikis: {total_seams} | Drop: {total_drops}",
                   f"Ayarlar: {settings_str} | Paralel Sunucu: {num_shards} | Inpaint: {total_inpaint} | Max Sure: {max_sec:.1f}s",
               ]
