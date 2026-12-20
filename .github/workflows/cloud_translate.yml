@@ -1,4 +1,4 @@
-# cloud-wf-v16
+# cloud-wf-v17
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -332,7 +332,7 @@ jobs:
 
               lines = [
                   "=" * 72,
-                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v22 • v131)",
+                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v28 • v137)",
                   f"Is: {job_id} | Sayfa: {len(all_dpages)} | Bolum: {len(chapters)} | Balon: {total_bubs} | Dikis: {total_seams} | Drop: {total_drops}",
                   f"Ayarlar: {settings_str} | Paralel Sunucu: {num_shards} | Inpaint: {total_inpaint} | Max Sure: {max_sec:.1f}s",
                   f"Motor: {next((str(sd.get('engineInfo','')) for sd in shard_diags if sd.get('engineInfo')), 'RapidOCR+Studio')}",
