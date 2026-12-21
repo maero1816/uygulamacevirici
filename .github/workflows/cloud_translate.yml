@@ -1,4 +1,4 @@
-# cloud-wf-v17
+# cloud-wf-v18
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -11,6 +11,11 @@ on:
       release_tag:
         description: "Gecici Release etiketi"
         required: true
+        type: string
+      release_id:
+        description: "Gizli Draft Release kimligi"
+        required: false
+        default: ""
         type: string
       src_lang:
         description: "Kaynak dil (en, ko, ja, zh, auto)"
@@ -33,12 +38,12 @@ on:
         default: "0"
         type: string
       num_shards:
-        description: "Paralel sunucu sayisi (1..6)"
+        description: "Paralel sunucu sayisi (1..8)"
         required: false
         default: "1"
         type: string
       shards_json:
-        description: "Matris dizisi (orn. [0,1,2,3])"
+        description: "Matris dizisi (orn. [0,1,2,3,4,5])"
         required: false
         default: "[0]"
         type: string
@@ -87,7 +92,7 @@ jobs:
             turkceyap-cloud-v12-pro-
             turkceyap-cloud-v11-syspy-
 
-      - name: Ortami dogrula + Java onbellek + paket indirme (paralel!)
+      - name: Ortami dogrula + Java onbellek + gizli paket indirme (paralel!)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -95,19 +100,74 @@ jobs:
           set -e
           JOB_ID="${{ inputs.job_id }}"
           TAG="${{ inputs.release_tag }}"
+          REL_ID="${{ inputs.release_id }}"
           VENV="$HOME/.cache/turkceyap_venv"
           JCACHE="$HOME/.cache/turkceyap_java_cache"
           mkdir -p "$HOME/.cache/turkceyap_models" "$JCACHE"
 
-          # 1) Paket indirmeyi arka planda hemen baslat!
+          # 1) Gizli Draft Release icinden girdi paketini arka planda hemen indir!
           (
-            for attempt in 1 2 3; do
-              if gh release download "$TAG" --repo "$GH_REPO" --pattern "job_${JOB_ID}_in.zip" --dir . --clobber; then
-                exit 0
-              fi
-              sleep $((attempt * 2))
-            done
-            exit 1
+            python3 - "$GH_REPO" "$TAG" "$REL_ID" "job_${JOB_ID}_in.zip" <<'PYEOF'
+            import json, os, sys, time, urllib.error, urllib.request
+
+            repo, tag, rel_id, asset_name = sys.argv[1:5]
+            tok = os.environ["GH_TOKEN"]
+            hdrs = {
+                "Authorization": f"Bearer {tok}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "TurkceYap-Cloud",
+            }
+
+            class _NoRedir(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
+            no_redir = urllib.request.build_opener(_NoRedir())
+
+            def get_rel():
+                if rel_id and rel_id.isdigit():
+                    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/{rel_id}", headers=hdrs)
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        return json.loads(r.read().decode("utf-8"))
+                req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=30", headers=hdrs)
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    for item in json.loads(r.read().decode("utf-8")):
+                        if item.get("tag_name") == tag:
+                            return item
+                raise RuntimeError("Gecici release bulunamadi")
+
+            for attempt in range(1, 5):
+                try:
+                    rel = get_rel()
+                    a_url = next((a["url"] for a in rel.get("assets", []) if a.get("name") == asset_name), "")
+                    if not a_url:
+                        raise RuntimeError(f"Asset yok: {asset_name}")
+                    dl_hdr = dict(hdrs)
+                    dl_hdr["Accept"] = "application/octet-stream"
+                    req_a = urllib.request.Request(a_url, headers=dl_hdr)
+                    try:
+                        resp = no_redir.open(req_a, timeout=60)
+                        data_stream = resp
+                    except urllib.error.HTTPError as he:
+                        if he.code in (301, 302, 303, 307, 308) and he.headers.get("Location"):
+                            req_s3 = urllib.request.Request(he.headers["Location"], headers={"User-Agent": "TurkceYap-Cloud"})
+                            data_stream = urllib.request.urlopen(req_s3, timeout=120)
+                        else:
+                            raise
+                    with data_stream, open(asset_name, "wb") as fout:
+                        while True:
+                            chunk = data_stream.read(65536)
+                            if not chunk:
+                                break
+                            fout.write(chunk)
+                    sys.exit(0)
+                except Exception as e:
+                    if attempt == 4:
+                        print(f"[DL ERR] {e}", file=sys.stderr)
+                        sys.exit(1)
+                    time.sleep(attempt * 2)
+            PYEOF
           ) &
           DL_PID=$!
 
@@ -177,23 +237,8 @@ jobs:
             --num-shards "$NUM_SHARDS" \
             --workers 0
           ls -lh "$OUT_NAME"
-          if [ "$NUM_SHARDS" = "1" ]; then
-            unzip -p "$OUT_NAME" cloud_report.txt > cloud_report.txt || true
-            if [ -s cloud_report.txt ]; then
-              head -n 45 cloud_report.txt >> "$GITHUB_STEP_SUMMARY" || true
-            fi
-          fi
 
-      - name: Tek-sunucu tani raporunu Artifact olarak yukle
-        if: ${{ inputs.num_shards == '1' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: turkceyap-bulut-raporu-${{ inputs.job_id }}
-          path: cloud_report.txt
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: Parca sonucunu yukle (cakisma korumali)
+      - name: Parca sonucunu gizli Draft Release'e yukle (cakisma korumali)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -201,24 +246,102 @@ jobs:
           set -e
           JOB_ID="${{ inputs.job_id }}"
           TAG="${{ inputs.release_tag }}"
+          REL_ID="${{ inputs.release_id }}"
           SHARD="${{ matrix.shard }}"
           NUM_SHARDS="${{ inputs.num_shards }}"
           OUT_NAME="job_${JOB_ID}_part_${SHARD}.zip"
+          DELETE_IN="0"
           if [ "$NUM_SHARDS" = "1" ]; then
             OUT_NAME="job_${JOB_ID}_out.zip"
+            DELETE_IN="1"
           fi
-          for attempt in 1 2 3 4 5; do
-            if gh release upload "$TAG" "$OUT_NAME" --repo "$GH_REPO" --clobber; then
-              break
-            fi
-            if [ "$attempt" = "5" ]; then
-              exit 1
-            fi
-            sleep $(( (RANDOM % 4) + attempt * 2 ))
-          done
-          if [ "$NUM_SHARDS" = "1" ]; then
-            gh release delete-asset "$TAG" "job_${JOB_ID}_in.zip" --repo "$GH_REPO" --yes || true
-          fi
+          python3 - "$GH_REPO" "$TAG" "$REL_ID" "$OUT_NAME" "$DELETE_IN" "job_${JOB_ID}_in.zip" <<'PYEOF'
+          import json, os, random, sys, time, urllib.parse, urllib.request
+
+          repo, tag, rel_id, out_name, del_in, in_name = sys.argv[1:7]
+          tok = os.environ["GH_TOKEN"]
+          hdrs = {
+              "Authorization": f"Bearer {tok}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "TurkceYap-Cloud",
+          }
+
+          def get_rel():
+              if rel_id and rel_id.isdigit():
+                  req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/{rel_id}", headers=hdrs)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return json.loads(r.read().decode("utf-8"))
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=30", headers=hdrs)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  for item in json.loads(r.read().decode("utf-8")):
+                      if item.get("tag_name") == tag:
+                          return item
+              raise RuntimeError("Gecici release bulunamadi")
+
+          def del_asset_by_name(rel, name):
+              for a in rel.get("assets", []):
+                  if a.get("name") == name and a.get("id"):
+                      try:
+                          req_d = urllib.request.Request(
+                              f"https://api.github.com/repos/{repo}/releases/assets/{a['id']}",
+                              headers=hdrs, method="DELETE"
+                          )
+                          with urllib.request.urlopen(req_d, timeout=30):
+                              pass
+                      except Exception:
+                          pass
+
+          data = open(out_name, "rb").read()
+          for attempt in range(1, 6):
+              try:
+                  rel = get_rel()
+                  del_asset_by_name(rel, out_name)
+                  up_base = rel["upload_url"].split("{", 1)[0]
+                  up_url = f"{up_base}?name={urllib.parse.quote(out_name)}"
+                  up_hdr = dict(hdrs)
+                  up_hdr["Content-Type"] = "application/zip"
+                  up_hdr["Content-Length"] = str(len(data))
+                  req_u = urllib.request.Request(up_url, data=data, headers=up_hdr, method="POST")
+                  with urllib.request.urlopen(req_u, timeout=120):
+                      pass
+                  if del_in == "1":
+                      del_asset_by_name(rel, in_name)
+                  sys.exit(0)
+              except Exception as e:
+                  if attempt == 5:
+                      print(f"[UPLOAD ERR] {e}", file=sys.stderr)
+                      sys.exit(1)
+                  time.sleep(random.uniform(1.5, 4.0) + attempt * 2.0)
+          PYEOF
+
+      - name: Hata durumunda ham girdi paketini hemen sil
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - "$GH_REPO" "${{ inputs.release_tag }}" "${{ inputs.release_id }}" "job_${{ inputs.job_id }}_in.zip" <<'PYEOF' || true
+          import json, os, sys, urllib.request
+          repo, tag, rel_id, in_name = sys.argv[1:5]
+          hdrs = {
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "TurkceYap-Cloud",
+          }
+          rel = None
+          if rel_id and rel_id.isdigit():
+              with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/{rel_id}", headers=hdrs), timeout=20) as r:
+                  rel = json.loads(r.read().decode("utf-8"))
+          if rel:
+              for a in rel.get("assets", []):
+                  if a.get("name") == in_name and a.get("id"):
+                      urllib.request.urlopen(urllib.request.Request(
+                          f"https://api.github.com/repos/{repo}/releases/assets/{a['id']}",
+                          headers=hdrs, method="DELETE"
+                      ), timeout=20)
+          PYEOF
 
   merge:
     needs: [worker]
@@ -226,7 +349,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Tum paralel parcalari ve bulut tani raporunu tek pakette birlestir
+      - name: Tum paralel parcalari gizli Draft Release'te birlestir ve ham girdiyi sil
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -234,13 +357,74 @@ jobs:
           set -e
           JOB_ID="${{ inputs.job_id }}"
           TAG="${{ inputs.release_tag }}"
+          REL_ID="${{ inputs.release_id }}"
           NUM_SHARDS="${{ inputs.num_shards }}"
           mkdir -p _parts
-          gh release download "$TAG" --repo "$GH_REPO" --pattern "job_${JOB_ID}_part_*.zip" --dir _parts --clobber
-          python3 - "$JOB_ID" "$NUM_SHARDS" <<'PYEOF'
-          import json, os, re, sys, zipfile
-          job_id = sys.argv[1]
-          num_shards = int(sys.argv[2])
+          python3 - "$GH_REPO" "$TAG" "$REL_ID" "$JOB_ID" "$NUM_SHARDS" <<'PYEOF'
+          import json, os, re, sys, urllib.error, urllib.parse, urllib.request, zipfile
+
+          repo, tag, rel_id, job_id, num_shards_s = sys.argv[1:6]
+          num_shards = int(num_shards_s)
+          tok = os.environ["GH_TOKEN"]
+          hdrs = {
+              "Authorization": f"Bearer {tok}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "TurkceYap-Cloud",
+          }
+
+          class _NoRedir(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          no_redir = urllib.request.build_opener(_NoRedir())
+
+          def get_rel():
+              if rel_id and rel_id.isdigit():
+                  req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/{rel_id}", headers=hdrs)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return json.loads(r.read().decode("utf-8"))
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=30", headers=hdrs)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  for item in json.loads(r.read().decode("utf-8")):
+                      if item.get("tag_name") == tag:
+                          return item
+              raise RuntimeError("Gecici release bulunamadi")
+
+          def download_asset(a_url, dest_path):
+              dl_hdr = dict(hdrs)
+              dl_hdr["Accept"] = "application/octet-stream"
+              req_a = urllib.request.Request(a_url, headers=dl_hdr)
+              try:
+                  stream = no_redir.open(req_a, timeout=60)
+              except urllib.error.HTTPError as he:
+                  if he.code in (301, 302, 303, 307, 308) and he.headers.get("Location"):
+                      stream = urllib.request.urlopen(urllib.request.Request(he.headers["Location"], headers={"User-Agent": "TurkceYap-Cloud"}), timeout=120)
+                  else:
+                      raise
+              with stream, open(dest_path, "wb") as fout:
+                  while True:
+                      chunk = stream.read(65536)
+                      if not chunk:
+                          break
+                      fout.write(chunk)
+
+          def del_asset_id(aid):
+              try:
+                  urllib.request.urlopen(urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases/assets/{aid}",
+                      headers=hdrs, method="DELETE"
+                  ), timeout=30)
+              except Exception:
+                  pass
+
+          rel = get_rel()
+          assets_by_name = {a.get("name", ""): a for a in rel.get("assets", [])}
+          for sid in range(num_shards):
+              pname = f"job_{job_id}_part_{sid}.zip"
+              if pname not in assets_by_name:
+                  raise RuntimeError(f"Eksik parca: {pname}")
+              download_asset(assets_by_name[pname]["url"], os.path.join("_parts", pname))
+
           merged_pages = []
           shard_diags = []
           out_name = f"job_{job_id}_out.zip"
@@ -256,8 +440,6 @@ jobs:
           with zipfile.ZipFile(out_name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
               for sid in range(num_shards):
                   pzip = os.path.join("_parts", f"job_{job_id}_part_{sid}.zip")
-                  if not os.path.isfile(pzip):
-                      raise RuntimeError(f"Eksik parca: {pzip}")
                   with zipfile.ZipFile(pzip, "r") as zin:
                       names = set(zin.namelist())
                       res = json.loads(zin.read("results.json").decode("utf-8"))
@@ -332,7 +514,7 @@ jobs:
 
               lines = [
                   "=" * 72,
-                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v28 • v137)",
+                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v30 • v139)",
                   f"Is: {job_id} | Sayfa: {len(all_dpages)} | Bolum: {len(chapters)} | Balon: {total_bubs} | Dikis: {total_seams} | Drop: {total_drops}",
                   f"Ayarlar: {settings_str} | Paralel Sunucu: {num_shards} | Inpaint: {total_inpaint} | Max Sure: {max_sec:.1f}s",
                   f"Motor: {next((str(sd.get('engineInfo','')) for sd in shard_diags if sd.get('engineInfo')), 'RapidOCR+Studio')}",
@@ -396,8 +578,7 @@ jobs:
                       lines.append(f"      TR  : {tr}")
 
               report_txt = "\n".join(lines) + "\n"
-              with open("cloud_report.txt", "w", encoding="utf-8") as rf:
-                  rf.write(report_txt)
+              # Tani raporu YALNIZCA gizli Draft Release icindeki out.zip'e yazilir (herkese acik Artifact/Summary YOK!)
               zout.writestr("cloud_report.txt", report_txt.encode("utf-8"))
               zout.writestr("cloud_diag.json", json.dumps({
                   "jobId": job_id,
@@ -406,26 +587,24 @@ jobs:
                   "pages": all_dpages,
               }, ensure_ascii=False).encode("utf-8"))
 
-              summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
-              if summary_path:
-                  with open(summary_path, "a", encoding="utf-8") as sf_out:
-                      sf_out.write(f"### TurkceYap Bulut Tani Raporu (`#{job_id}`)\n")
-                      sf_out.write(f"- **Sayfa:** {len(all_dpages)} | **Bolum:** {len(chapters)} | **Balon:** {total_bubs} | **Anomali:** {len(anomalies)} | **Max Sure:** {max_sec:.1f}s\n")
-                      if anomalies:
-                          sf_out.write("\n```text\n" + "\n".join(anomalies[:30]) + "\n```\n")
-          print(f"[MERGE] {num_shards} paralel sunucu -> {len(merged_pages)} sayfa + cloud_report.txt ({os.path.getsize('cloud_report.txt')} B) birlestirildi: {out_name}")
-          PYEOF
-          ls -lh "job_${JOB_ID}_out.zip" "cloud_report.txt"
-          gh release upload "$TAG" "job_${JOB_ID}_out.zip" --repo "$GH_REPO" --clobber
-          gh release delete-asset "$TAG" "job_${JOB_ID}_in.zip" --repo "$GH_REPO" --yes || true
-          for sid in $(seq 0 $((NUM_SHARDS - 1))); do
-            gh release delete-asset "$TAG" "job_${JOB_ID}_part_${sid}.zip" --repo "$GH_REPO" --yes || true
-          done
+          out_data = open(out_name, "rb").read()
+          if out_name in assets_by_name and assets_by_name[out_name].get("id"):
+              del_asset_id(assets_by_name[out_name]["id"])
+          up_base = rel["upload_url"].split("{", 1)[0]
+          up_hdr = dict(hdrs)
+          up_hdr["Content-Type"] = "application/zip"
+          up_hdr["Content-Length"] = str(len(out_data))
+          urllib.request.urlopen(urllib.request.Request(
+              f"{up_base}?name={urllib.parse.quote(out_name)}", data=out_data, headers=up_hdr, method="POST"
+          ), timeout=120)
 
-      - name: Bulut tani raporunu Artifact olarak yukle (7 gun)
-        uses: actions/upload-artifact@v4
-        with:
-          name: turkceyap-bulut-raporu-${{ inputs.job_id }}
-          path: cloud_report.txt
-          retention-days: 7
-          if-no-files-found: ignore
+          # Ham girdi + ara parcalari hemen gizli Draft Release'ten sil!
+          in_name = f"job_{job_id}_in.zip"
+          if in_name in assets_by_name and assets_by_name[in_name].get("id"):
+              del_asset_id(assets_by_name[in_name]["id"])
+          for sid in range(num_shards):
+              pn = f"job_{job_id}_part_{sid}.zip"
+              if pn in assets_by_name and assets_by_name[pn].get("id"):
+                  del_asset_id(assets_by_name[pn]["id"])
+          print(f"[MERGE] {num_shards} sunucu -> {len(merged_pages)} sayfa hazir ({len(out_data) // 1024} KB, max={max_sec:.1f}s)")
+          PYEOF
