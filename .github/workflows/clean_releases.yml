@@ -1,0 +1,97 @@
+name: Eski Surumleri Toplu Sil
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Silme modu"
+        required: true
+        default: "keep_latest_1"
+        type: choice
+        options:
+          - keep_latest_1
+          - keep_latest_3
+          - temp_only
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Eski Releases ve Tags temizle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          CLEAN_MODE: ${{ inputs.mode }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, urllib.parse, urllib.request
+
+          repo = os.environ["GH_REPO"]
+          mode = os.environ["CLEAN_MODE"]
+          hdrs = {
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "TurkceYap-Cleaner",
+          }
+
+          def api(method, path):
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}{path}", headers=hdrs, method=method)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  body = r.read().decode("utf-8")
+                  return json.loads(body) if body else None
+
+          releases = []
+          for page in range(1, 30):
+              batch = api("GET", f"/releases?per_page=100&page={page}")
+              if not batch:
+                  break
+              releases.extend(batch)
+
+          def is_temp(r):
+              tag = (r.get("tag_name") or "").lower()
+              name = (r.get("name") or "").lower()
+              return bool(r.get("draft")) or tag.startswith("cloud-tmp-") or name.startswith("tmp-") or "bulut ceviri" in name
+
+          keep_ids = set()
+          if mode == "temp_only":
+              keep_ids = {r["id"] for r in releases if not is_temp(r)}
+          else:
+              keep_n = 1 if mode == "keep_latest_1" else 3
+              normal = sorted([r for r in releases if not is_temp(r)], key=lambda x: x.get("created_at", ""), reverse=True)
+              keep_ids = {r["id"] for r in normal[:keep_n]}
+
+          deleted = 0
+          for r in releases:
+              if r["id"] in keep_ids:
+                  continue
+              try:
+                  api("DELETE", f"/releases/{r['id']}")
+                  deleted += 1
+              except Exception:
+                  pass
+              tag = r.get("tag_name") or ""
+              if tag:
+                  try:
+                      api("DELETE", f"/git/refs/tags/{urllib.parse.quote(tag, safe='')}")
+                  except Exception:
+                      pass
+
+          # Sahipsiz kalmis cloud-tmp-* etiketlerini de sil
+          try:
+              refs = api("GET", "/git/matching-refs/tags/cloud-tmp-") or []
+              for ref in refs:
+                  tname = (ref.get("ref") or "").replace("refs/tags/", "")
+                  if tname:
+                      try:
+                          api("DELETE", f"/git/refs/tags/{urllib.parse.quote(tname, safe='')}")
+                      except Exception:
+                          pass
+          except Exception:
+              pass
+
+          print(f"Temizlik bitti: {deleted} surum silindi, {len(keep_ids)} surum korundu.")
+          PYEOF
