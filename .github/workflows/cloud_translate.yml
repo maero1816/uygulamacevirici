@@ -1,4 +1,4 @@
-# cloud-wf-v18
+# cloud-wf-v20
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -87,9 +87,10 @@ jobs:
             ~/.cache/turkceyap_models
             ~/.cache/turkceyap_java_cache
             ~/.cache/turkceyap_venv
-          key: turkceyap-cloud-v12-pro-${{ runner.os }}
+            ~/.cache/rapidocr
+          key: turkceyap-cloud-v13-v5pro-${{ runner.os }}
           restore-keys: |
-            turkceyap-cloud-v12-pro-
+            turkceyap-cloud-v13-v5pro-
             turkceyap-cloud-v11-syspy-
 
       - name: Ortami dogrula + Java onbellek + gizli paket indirme (paralel!)
@@ -106,69 +107,68 @@ jobs:
           mkdir -p "$HOME/.cache/turkceyap_models" "$JCACHE"
 
           # 1) Gizli Draft Release icinden girdi paketini arka planda hemen indir!
-          (
-            python3 - "$GH_REPO" "$TAG" "$REL_ID" "job_${JOB_ID}_in.zip" <<'PYEOF'
-            import json, os, sys, time, urllib.error, urllib.request
+          cat <<'PYEOF' > _dl_in.py
+          import json, os, sys, time, urllib.error, urllib.request
 
-            repo, tag, rel_id, asset_name = sys.argv[1:5]
-            tok = os.environ["GH_TOKEN"]
-            hdrs = {
-                "Authorization": f"Bearer {tok}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": "TurkceYap-Cloud",
-            }
+          repo, tag, rel_id, asset_name = sys.argv[1:5]
+          tok = os.environ["GH_TOKEN"]
+          hdrs = {
+              "Authorization": f"Bearer {tok}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "TurkceYap-Cloud",
+          }
 
-            class _NoRedir(urllib.request.HTTPRedirectHandler):
-                def redirect_request(self, req, fp, code, msg, headers, newurl):
-                    return None
+          class _NoRedir(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
 
-            no_redir = urllib.request.build_opener(_NoRedir())
+          no_redir = urllib.request.build_opener(_NoRedir())
 
-            def get_rel():
-                if rel_id and rel_id.isdigit():
-                    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/{rel_id}", headers=hdrs)
-                    with urllib.request.urlopen(req, timeout=30) as r:
-                        return json.loads(r.read().decode("utf-8"))
-                req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=30", headers=hdrs)
-                with urllib.request.urlopen(req, timeout=30) as r:
-                    for item in json.loads(r.read().decode("utf-8")):
-                        if item.get("tag_name") == tag:
-                            return item
-                raise RuntimeError("Gecici release bulunamadi")
+          def get_rel():
+              if rel_id and rel_id.isdigit():
+                  req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/{rel_id}", headers=hdrs)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return json.loads(r.read().decode("utf-8"))
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=30", headers=hdrs)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  for item in json.loads(r.read().decode("utf-8")):
+                      if item.get("tag_name") == tag:
+                          return item
+              raise RuntimeError("Gecici release bulunamadi")
 
-            for attempt in range(1, 5):
-                try:
-                    rel = get_rel()
-                    a_url = next((a["url"] for a in rel.get("assets", []) if a.get("name") == asset_name), "")
-                    if not a_url:
-                        raise RuntimeError(f"Asset yok: {asset_name}")
-                    dl_hdr = dict(hdrs)
-                    dl_hdr["Accept"] = "application/octet-stream"
-                    req_a = urllib.request.Request(a_url, headers=dl_hdr)
-                    try:
-                        resp = no_redir.open(req_a, timeout=60)
-                        data_stream = resp
-                    except urllib.error.HTTPError as he:
-                        if he.code in (301, 302, 303, 307, 308) and he.headers.get("Location"):
-                            req_s3 = urllib.request.Request(he.headers["Location"], headers={"User-Agent": "TurkceYap-Cloud"})
-                            data_stream = urllib.request.urlopen(req_s3, timeout=120)
-                        else:
-                            raise
-                    with data_stream, open(asset_name, "wb") as fout:
-                        while True:
-                            chunk = data_stream.read(65536)
-                            if not chunk:
-                                break
-                            fout.write(chunk)
-                    sys.exit(0)
-                except Exception as e:
-                    if attempt == 4:
-                        print(f"[DL ERR] {e}", file=sys.stderr)
-                        sys.exit(1)
-                    time.sleep(attempt * 2)
-            PYEOF
-          ) &
+          for attempt in range(1, 5):
+              try:
+                  rel = get_rel()
+                  a_url = next((a["url"] for a in rel.get("assets", []) if a.get("name") == asset_name), "")
+                  if not a_url:
+                      raise RuntimeError(f"Asset yok: {asset_name}")
+                  dl_hdr = dict(hdrs)
+                  dl_hdr["Accept"] = "application/octet-stream"
+                  req_a = urllib.request.Request(a_url, headers=dl_hdr)
+                  try:
+                      resp = no_redir.open(req_a, timeout=60)
+                      data_stream = resp
+                  except urllib.error.HTTPError as he:
+                      if he.code in (301, 302, 303, 307, 308) and he.headers.get("Location"):
+                          req_s3 = urllib.request.Request(he.headers["Location"], headers={"User-Agent": "TurkceYap-Cloud"})
+                          data_stream = urllib.request.urlopen(req_s3, timeout=120)
+                      else:
+                          raise
+                  with data_stream, open(asset_name, "wb") as fout:
+                      while True:
+                          chunk = data_stream.read(65536)
+                          if not chunk:
+                              break
+                          fout.write(chunk)
+                  sys.exit(0)
+              except Exception as e:
+                  if attempt == 4:
+                      print(f"[DL ERR] {e}", file=sys.stderr)
+                      sys.exit(1)
+                  time.sleep(attempt * 2)
+          PYEOF
+          python3 _dl_in.py "$GH_REPO" "$TAG" "$REL_ID" "job_${JOB_ID}_in.zip" &
           DL_PID=$!
 
           # 2) Java kural koprusunu hash kontrollu onbellekten yukle (degismediyse 0.05s!)
@@ -195,12 +195,12 @@ jobs:
           ) &
           JAVAC_PID=$!
 
-          # 3) Onbellekteki Python sanal ortamini dogrula (eksikse tek seferde kurar)
-          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import rapidocr_onnxruntime, cv2, PIL, pillow_avif, numpy, requests, wordninja" 2>/dev/null; then
+          # 3) Onbellekteki Python sanal ortamini dogrula (official rapidocr PP-OCRv5 + rapidocr-onnxruntime yedek!)
+          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import rapidocr, rapidocr_onnxruntime, onnxruntime, cv2, PIL, pillow_avif, numpy, requests, wordninja" 2>/dev/null; then
             rm -rf "$VENV"
             python3 -m venv "$VENV"
             "$VENV/bin/pip" install --quiet --no-cache-dir \
-              rapidocr-onnxruntime opencv-python-headless Pillow pillow-avif-plugin numpy requests wordninja
+              rapidocr rapidocr-onnxruntime onnxruntime opencv-python-headless Pillow pillow-avif-plugin numpy requests wordninja pyyaml
           fi
 
           wait "$JAVAC_PID"
@@ -427,6 +427,7 @@ jobs:
 
           merged_pages = []
           shard_diags = []
+          merged_series_title = ""
           out_name = f"job_{job_id}_out.zip"
 
           def looks_en(src, tr):
@@ -443,6 +444,8 @@ jobs:
                   with zipfile.ZipFile(pzip, "r") as zin:
                       names = set(zin.namelist())
                       res = json.loads(zin.read("results.json").decode("utf-8"))
+                      if not merged_series_title and res.get("seriesTitle"):
+                          merged_series_title = str(res.get("seriesTitle") or "").strip()
                       for pg in res.get("pages", []):
                           merged_pages.append(pg)
                           pf = pg.get("patchFile") or ""
@@ -459,6 +462,7 @@ jobs:
                   pg.pop("idx", None)
               zout.writestr("results.json", json.dumps({
                   "jobId": job_id,
+                  "seriesTitle": merged_series_title,
                   "pages": merged_pages,
               }, ensure_ascii=False))
 
@@ -496,6 +500,8 @@ jobs:
                       infos.append(f"[INFO:P4_RESCUE]   {ptag} | {r4.get('rect')} \"{r4.get('text','')}\" (conf={r4.get('conf')})")
                   for sf in p.get("space_fixes", []):
                       infos.append(f"[INFO:SPACE_FIX]   {ptag} | \"{sf.get('before','')}\" -> \"{sf.get('after','')}\"")
+                  for r5 in p.get("p5_refines", []):
+                      infos.append(f"[INFO:P5_REFINE]   {ptag} | \"{r5.get('before','')}\" -> \"{r5.get('after','')}\" ({r5.get('view','')})")
                   for bi, b in enumerate(bubs, 1):
                       btag = f"{ptag} B#{bi}"
                       src = b.get("src", "")
@@ -514,7 +520,7 @@ jobs:
 
               lines = [
                   "=" * 72,
-                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v30 • v139)",
+                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v33 • v142)",
                   f"Is: {job_id} | Sayfa: {len(all_dpages)} | Bolum: {len(chapters)} | Balon: {total_bubs} | Dikis: {total_seams} | Drop: {total_drops}",
                   f"Ayarlar: {settings_str} | Paralel Sunucu: {num_shards} | Inpaint: {total_inpaint} | Max Sure: {max_sec:.1f}s",
                   f"Motor: {next((str(sd.get('engineInfo','')) for sd in shard_diags if sd.get('engineInfo')), 'RapidOCR+Studio')}",
