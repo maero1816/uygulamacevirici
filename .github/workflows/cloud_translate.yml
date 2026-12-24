@@ -1,4 +1,4 @@
-# cloud-wf-v20
+# cloud-wf-v21
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -315,15 +315,15 @@ jobs:
                   time.sleep(random.uniform(1.5, 4.0) + attempt * 2.0)
           PYEOF
 
-      - name: Hata durumunda ham girdi paketini hemen sil
+      - name: Hata durumunda ham girdiyi sil ve hata isareti birak
         if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          python3 - "$GH_REPO" "${{ inputs.release_tag }}" "${{ inputs.release_id }}" "job_${{ inputs.job_id }}_in.zip" <<'PYEOF' || true
-          import json, os, sys, urllib.request
-          repo, tag, rel_id, in_name = sys.argv[1:5]
+          python3 - "$GH_REPO" "${{ inputs.release_tag }}" "${{ inputs.release_id }}" "job_${{ inputs.job_id }}_in.zip" "job_${{ inputs.job_id }}_err.txt" <<'PYEOF' || true
+          import json, os, sys, urllib.parse, urllib.request
+          repo, tag, rel_id, in_name, err_name = sys.argv[1:6]
           hdrs = {
               "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
               "Accept": "application/vnd.github+json",
@@ -337,10 +337,24 @@ jobs:
           if rel:
               for a in rel.get("assets", []):
                   if a.get("name") == in_name and a.get("id"):
-                      urllib.request.urlopen(urllib.request.Request(
-                          f"https://api.github.com/repos/{repo}/releases/assets/{a['id']}",
-                          headers=hdrs, method="DELETE"
-                      ), timeout=20)
+                      try:
+                          urllib.request.urlopen(urllib.request.Request(
+                              f"https://api.github.com/repos/{repo}/releases/assets/{a['id']}",
+                              headers=hdrs, method="DELETE"
+                          ), timeout=20)
+                      except Exception:
+                          pass
+              has_err = any(a.get("name") == err_name for a in rel.get("assets", []))
+              if not has_err and rel.get("upload_url"):
+                  up_base = rel["upload_url"].split("{", 1)[0]
+                  payload = b"worker_failed\n"
+                  up_hdr = dict(hdrs)
+                  up_hdr["Content-Type"] = "text/plain"
+                  up_hdr["Content-Length"] = str(len(payload))
+                  urllib.request.urlopen(urllib.request.Request(
+                      f"{up_base}?name={urllib.parse.quote(err_name)}",
+                      data=payload, headers=up_hdr, method="POST"
+                  ), timeout=20)
           PYEOF
 
   merge:
@@ -520,7 +534,7 @@ jobs:
 
               lines = [
                   "=" * 72,
-                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v33 • v142)",
+                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v34 • v143)",
                   f"Is: {job_id} | Sayfa: {len(all_dpages)} | Bolum: {len(chapters)} | Balon: {total_bubs} | Dikis: {total_seams} | Drop: {total_drops}",
                   f"Ayarlar: {settings_str} | Paralel Sunucu: {num_shards} | Inpaint: {total_inpaint} | Max Sure: {max_sec:.1f}s",
                   f"Motor: {next((str(sd.get('engineInfo','')) for sd in shard_diags if sd.get('engineInfo')), 'RapidOCR+Studio')}",
