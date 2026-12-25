@@ -1,4 +1,4 @@
-# cloud-wf-v21
+# cloud-wf-v22
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -442,6 +442,7 @@ jobs:
           merged_pages = []
           shard_diags = []
           merged_series_title = ""
+          merged_locked_names = set()
           out_name = f"job_{job_id}_out.zip"
 
           def looks_en(src, tr):
@@ -460,6 +461,9 @@ jobs:
                       res = json.loads(zin.read("results.json").decode("utf-8"))
                       if not merged_series_title and res.get("seriesTitle"):
                           merged_series_title = str(res.get("seriesTitle") or "").strip()
+                      for _lnm in (res.get("lockedNames") or []):
+                          if _lnm:
+                              merged_locked_names.add(str(_lnm))
                       for pg in res.get("pages", []):
                           merged_pages.append(pg)
                           pf = pg.get("patchFile") or ""
@@ -477,6 +481,7 @@ jobs:
               zout.writestr("results.json", json.dumps({
                   "jobId": job_id,
                   "seriesTitle": merged_series_title,
+                  "lockedNames": sorted(merged_locked_names)[:60],
                   "pages": merged_pages,
               }, ensure_ascii=False))
 
@@ -534,7 +539,7 @@ jobs:
 
               lines = [
                   "=" * 72,
-                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v34 • v143)",
+                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v36 • v145)",
                   f"Is: {job_id} | Sayfa: {len(all_dpages)} | Bolum: {len(chapters)} | Balon: {total_bubs} | Dikis: {total_seams} | Drop: {total_drops}",
                   f"Ayarlar: {settings_str} | Paralel Sunucu: {num_shards} | Inpaint: {total_inpaint} | Max Sure: {max_sec:.1f}s",
                   f"Motor: {next((str(sd.get('engineInfo','')) for sd in shard_diags if sd.get('engineInfo')), 'RapidOCR+Studio')}",
