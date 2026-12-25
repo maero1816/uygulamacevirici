@@ -1,4 +1,4 @@
-# cloud-wf-v22
+# cloud-wf-v23
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -508,6 +508,7 @@ jobs:
 
               anomalies = []
               infos = []
+              mt_fail_total = sum(int(sd.get("mtFailedSeams", 0)) for sd in shard_diags)
               for p in all_dpages:
                   pidx = int(p.get("idx", 0))
                   ptag = f"P#{pidx:02d}"
@@ -526,7 +527,9 @@ jobs:
                       src = b.get("src", "")
                       tr = b.get("tr", "")
                       rd = b.get("rdiag") or {}
-                      if b.get("skipped_same"):
+                      if b.get("mt_failed"):
+                          mt_fail_total += 1
+                      elif b.get("skipped_same"):
                           anomalies.append(f"[WARN:SAME_TR]     {btag} | Ceviri orijinalle ayni kaldi (atlandi!): \"{src[:70]}\"")
                       elif looks_en(src, tr):
                           anomalies.append(f"[WARN:STILL_EN]    {btag} | Hala Ingilizce gorunuyor: \"{src[:45]}\" -> \"{tr[:45]}\"")
@@ -537,9 +540,12 @@ jobs:
                       if t_sz > 10.0 and d_sz > 0.0 and (d_sz / t_sz) < 0.72:
                           anomalies.append(f"[WARN:FONT_SHRUNK] {btag} | hedef={t_sz:.0f}px -> cizilen={d_sz:.0f}px ({d_sz/t_sz:.2f}x, {rd.get('lines',0)}L) \"{tr[:45]}\"")
 
+              if mt_fail_total > 0:
+                  anomalies.insert(0, f"[WARN:MT_FAIL]     {mt_fail_total}")
+
               lines = [
                   "=" * 72,
-                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v36 • v145)",
+                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v37 • v146)",
                   f"Is: {job_id} | Sayfa: {len(all_dpages)} | Bolum: {len(chapters)} | Balon: {total_bubs} | Dikis: {total_seams} | Drop: {total_drops}",
                   f"Ayarlar: {settings_str} | Paralel Sunucu: {num_shards} | Inpaint: {total_inpaint} | Max Sure: {max_sec:.1f}s",
                   f"Motor: {next((str(sd.get('engineInfo','')) for sd in shard_diags if sd.get('engineInfo')), 'RapidOCR+Studio')}",
@@ -577,7 +583,7 @@ jobs:
                       )
                   for bi, b in enumerate(bubs, 1):
                       rd = b.get("rdiag") or {}
-                      mode = rd.get("mode", "SKIPPED" if b.get("skipped_same") else "NO_PATCH")
+                      mode = rd.get("mode", "MT_FAIL" if b.get("mt_failed") else ("SKIPPED" if b.get("skipped_same") else "NO_PATCH"))
                       c_fail = f" fail={rd['closed_fail']}" if rd.get("closed_fail") else ""
                       ov = f" ov={rd['overhang']}" if rd.get("overhang") else ""
                       lnk = f" link={b['linked']}" if b.get("linked") else ""
