@@ -157,5 +157,5 @@ jobs:
             --font-style "$SIM_FONT_STYLE" \
             --font-scale "$SIM_FONT_SCALE" \
             --format-mode "$SIM_FORMAT_MODE" \
-            --src-root "_cloud_src" \
+            --src-root "$GITHUB_WORKSPACE/_cloud_src" \
             $MASK_ARG
