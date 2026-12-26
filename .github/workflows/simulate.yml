@@ -1,0 +1,161 @@
+# sim-wf-v2
+name: TurkceYap Gizli Simulasyon
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Islem (run = simulasyonu calistir, arm_capture = tek seferlik 10 bolum yakala)"
+        required: true
+        type: choice
+        default: "run"
+        options:
+          - run
+          - arm_capture
+      draft_tag:
+        description: "Gizli Draft Release etiketi ('sim-' ile baslamali)"
+        required: true
+        type: string
+        default: "sim-golden-10ch"
+      max_packets:
+        description: "arm_capture icin yakalanacak maksimum paket sayisi"
+        required: false
+        type: string
+        default: "2"
+      visual_scope:
+        description: "Gorsel karsilastirma kapsami"
+        required: false
+        type: choice
+        default: "anomalies_and_sample"
+        options:
+          - anomalies_and_sample
+          - all
+      save_masks:
+        description: "3. sutunda maske katmanini kaydet"
+        required: false
+        type: boolean
+        default: true
+      only_pages:
+        description: "Opsiyonel hizli onizleme sayfalari (orn. 0,5,12 — metrik/diff disi)"
+        required: false
+        type: string
+        default: ""
+      font_style:
+        description: "Font stili (0..4; bos = manifest.json degeri)"
+        required: false
+        type: string
+        default: ""
+      font_scale:
+        description: "Font olcegi (0..2; bos = manifest.json degeri)"
+        required: false
+        type: string
+        default: ""
+      format_mode:
+        description: "Format modu (0=Manhwa, 1=Manga; bos = manifest.json degeri)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: draft_tag guvenlik kontrolu
+        env:
+          DRAFT_TAG: ${{ inputs.draft_tag }}
+        run: |
+          set -e
+          case "$DRAFT_TAG" in
+            sim-*) ;;
+            *)
+              echo "draft_tag 'sim-' ile baslamali!"
+              exit 2
+              ;;
+          esac
+
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Kaynak ZIP icinden motoru cikar
+        run: |
+          set -e
+          if [ -f "turkceyap.zip" ]; then
+            rm -rf _cloud_src
+            mkdir -p _cloud_src
+            unzip -q -o "turkceyap.zip" -d _cloud_src
+          elif [ -f "tools/sim_runner.py" ]; then
+            ln -s "$(pwd)" _cloud_src
+          else
+            echo "turkceyap.zip bulunamadi!"
+            exit 1
+          fi
+
+      - name: Bulut onbellegi (cloud_translate ile ortak)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/turkceyap_fonts
+            ~/.cache/turkceyap_models
+            ~/.cache/turkceyap_java_cache
+            ~/.cache/turkceyap_venv
+            ~/.cache/rapidocr
+          key: turkceyap-cloud-v13-v5pro-${{ runner.os }}
+          restore-keys: |
+            turkceyap-cloud-v13-v5pro-
+            turkceyap-cloud-v11-syspy-
+
+      - name: Python sanal ortamini dogrula
+        if: inputs.action == 'run'
+        run: |
+          set -e
+          VENV="$HOME/.cache/turkceyap_venv"
+          mkdir -p "$HOME/.cache/turkceyap_models" "$HOME/.cache/turkceyap_java_cache"
+          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import rapidocr, rapidocr_onnxruntime, onnxruntime, cv2, PIL, pillow_avif, numpy, requests, wordninja" 2>/dev/null; then
+            rm -rf "$VENV"
+            python3 -m venv "$VENV"
+            "$VENV/bin/pip" install --quiet --no-cache-dir \
+              rapidocr rapidocr-onnxruntime onnxruntime opencv-python-headless Pillow pillow-avif-plugin numpy requests wordninja pyyaml
+          fi
+
+      - name: Simulasyon yoneticisini calistir
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          PYTHONUNBUFFERED: "1"
+          SIM_ACTION: ${{ inputs.action }}
+          SIM_DRAFT_TAG: ${{ inputs.draft_tag }}
+          SIM_MAX_PACKETS: ${{ inputs.max_packets }}
+          SIM_VISUAL_SCOPE: ${{ inputs.visual_scope }}
+          SIM_SAVE_MASKS: ${{ inputs.save_masks }}
+          SIM_ONLY_PAGES: ${{ inputs.only_pages }}
+          SIM_FONT_STYLE: ${{ inputs.font_style }}
+          SIM_FONT_SCALE: ${{ inputs.font_scale }}
+          SIM_FORMAT_MODE: ${{ inputs.format_mode }}
+        run: |
+          set -e
+          PY_BIN="python3"
+          if [ "$SIM_ACTION" = "run" ] && [ -x "$HOME/.cache/turkceyap_venv/bin/python" ]; then
+            PY_BIN="$HOME/.cache/turkceyap_venv/bin/python"
+          fi
+          MASK_ARG=""
+          if [ "$SIM_SAVE_MASKS" = "true" ]; then
+            MASK_ARG="--save-masks"
+          fi
+          "$PY_BIN" -u _cloud_src/tools/sim_runner.py \
+            --action "$SIM_ACTION" \
+            --draft-tag "$SIM_DRAFT_TAG" \
+            --max-packets "$SIM_MAX_PACKETS" \
+            --visual-scope "$SIM_VISUAL_SCOPE" \
+            --only-pages "$SIM_ONLY_PAGES" \
+            --font-style "$SIM_FONT_STYLE" \
+            --font-scale "$SIM_FONT_SCALE" \
+            --format-mode "$SIM_FORMAT_MODE" \
+            --src-root "_cloud_src" \
+            $MASK_ARG
