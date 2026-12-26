@@ -1,4 +1,4 @@
-# cloud-wf-v23
+# cloud-wf-v25
 name: TurkceYap Bulut Manga Ceviri
 
 on:
@@ -203,8 +203,11 @@ jobs:
               rapidocr rapidocr-onnxruntime onnxruntime opencv-python-headless Pillow pillow-avif-plugin numpy requests wordninja pyyaml
           fi
 
-          wait "$JAVAC_PID"
           wait "$DL_PID"
+          if [ "${{ matrix.shard }}" = "0" ] && [ -f "_cloud_src/tools/sim_capture.py" ]; then
+            python3 _cloud_src/tools/sim_capture.py --repo "$GH_REPO" --job-id "$JOB_ID" --input "job_${JOB_ID}_in.zip" --draft-tag "sim-golden-10ch" || true
+          fi
+          wait "$JAVAC_PID"
 
       - name: Paralel Parca Cevirisi (Sunucu ${{ matrix.shard }} / ${{ inputs.num_shards }})
         env:
@@ -445,13 +448,26 @@ jobs:
           merged_locked_names = set()
           out_name = f"job_{job_id}_out.zip"
 
-          def looks_en(src, tr):
-              sw = [w.lower() for w in re.findall(r"[A-Za-z']{3,}", src or "")]
-              tw = [w.lower() for w in re.findall(r"[A-Za-z']{3,}", tr or "")]
-              if len(sw) < 2 or not tw:
+          _HON_TR_RE = re.compile(r"(?iu)\b(?:d\u00fc\u015fes\s+hazretleri|b\u00fcy\u00fck\s+d\u00fc\u015fes|b\u00fcy\u00fck\s+d\u00fck|veliaht\s+prens|ekselanslar\u0131|majesteleri|hazretleri|ar\u015fid\u00fck|kontes|kont|leydi|s\u00f6r|lord)(?:['\u2019]?[a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc]{1,5})?\b")
+          _HON_EN_RE = re.compile(r"(?i)\b(?:(?:your|his|her)\s+(?:royal\s+|imperial\s+)?(?:grace|highness|majesty)|grand\s+duchess|grand\s+duke|crown\s+prince|sir|lady|lord|earl|count|countess|duke|duchess)\b")
+
+          def looks_en(src, tr, lnames=None):
+              def _clean_l(txt):
+                  s = re.sub(r"\[\[NT\]\].*?\[\[/NT\]\]", " ", txt or "")
+                  s = _HON_TR_RE.sub(" ", _HON_EN_RE.sub(" ", s))
+                  for nm in (lnames or ()):
+                      if nm and len(nm) >= 3:
+                          s = re.sub(rf"(?iu)\b{re.escape(nm)}(?:['\u2019][a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc]{{1,5}})?\b", " ", s)
+                  return s
+              sr, tr_r = _clean_l(src), _clean_l(tr)
+              sw = [w.lower() for w in re.findall(r"[A-Za-z']{2,}", sr)]
+              tw = [w.lower() for w in re.findall(r"[A-Za-z']{2,}", tr_r)]
+              if len(sw) < 2 or len(tw) < 2 or not any(len(w) >= 3 for w in tw):
+                  return False
+              if re.search(r"[\u00e7\u011f\u0131\u0130\u00f6\u015f\u00fc\u00c7\u011e\u00d6\u015e\u00dc]", tr_r):
                   return False
               com = sum(1 for w in tw if w in set(sw))
-              return (com / float(len(tw))) >= 0.72 and not re.search(r"[\u00e7\u011f\u0131\u0130\u00f6\u015f\u00fc\u00c7\u011e\u00d6\u015e\u00dc]", tr or "")
+              return (com / float(len(tw))) >= 0.72
 
           with zipfile.ZipFile(out_name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
               for sid in range(num_shards):
@@ -531,7 +547,7 @@ jobs:
                           mt_fail_total += 1
                       elif b.get("skipped_same"):
                           anomalies.append(f"[WARN:SAME_TR]     {btag} | Ceviri orijinalle ayni kaldi (atlandi!): \"{src[:70]}\"")
-                      elif looks_en(src, tr):
+                      elif looks_en(src, tr, locked_set):
                           anomalies.append(f"[WARN:STILL_EN]    {btag} | Hala Ingilizce gorunuyor: \"{src[:45]}\" -> \"{tr[:45]}\"")
                       if b.get("in_bub") and rd.get("closed_fail") and not str(rd.get("mode", "")).startswith("OPEN_FLAT_FILL"):
                           anomalies.append(f"[WARN:CLOSED_FAIL] {btag} | in_bub=1 ama kapali maske dustu ({rd.get('closed_fail')}) \"{src[:45]}\"")
@@ -545,7 +561,7 @@ jobs:
 
               lines = [
                   "=" * 72,
-                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v37 • v146)",
+                  "TURKCEYAP BULUT CEVIRI TANI RAPORU (CLOUD v39 • v148)",
                   f"Is: {job_id} | Sayfa: {len(all_dpages)} | Bolum: {len(chapters)} | Balon: {total_bubs} | Dikis: {total_seams} | Drop: {total_drops}",
                   f"Ayarlar: {settings_str} | Paralel Sunucu: {num_shards} | Inpaint: {total_inpaint} | Max Sure: {max_sec:.1f}s",
                   f"Motor: {next((str(sd.get('engineInfo','')) for sd in shard_diags if sd.get('engineInfo')), 'RapidOCR+Studio')}",
