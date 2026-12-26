@@ -1,4 +1,4 @@
-# sim-wf-v2
+# sim-wf-v3
 name: TurkceYap Gizli Simulasyon
 
 on:
@@ -52,6 +52,11 @@ on:
         default: ""
       format_mode:
         description: "Format modu (0=Manhwa, 1=Manga; bos = manifest.json degeri)"
+        required: false
+        type: string
+        default: ""
+      art_text_mode:
+        description: "Sanatsal yazi modu (0=Stilize tam ceviri, 1=Cevirmen notu; bos = manifest)"
         required: false
         type: string
         default: ""
@@ -138,6 +143,7 @@ jobs:
           SIM_FONT_STYLE: ${{ inputs.font_style }}
           SIM_FONT_SCALE: ${{ inputs.font_scale }}
           SIM_FORMAT_MODE: ${{ inputs.format_mode }}
+          SIM_ART_TEXT_MODE: ${{ inputs.art_text_mode }}
         run: |
           set -e
           PY_BIN="python3"
@@ -157,5 +163,6 @@ jobs:
             --font-style "$SIM_FONT_STYLE" \
             --font-scale "$SIM_FONT_SCALE" \
             --format-mode "$SIM_FORMAT_MODE" \
-            --src-root "$GITHUB_WORKSPACE/_cloud_src" \
+            --art-text-mode "$SIM_ART_TEXT_MODE" \
+            --src-root "_cloud_src" \
             $MASK_ARG
