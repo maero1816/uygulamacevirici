@@ -1,16 +1,17 @@
-# sim-wf-v5
+# sim-wf-v6
 name: TurkceYap Gizli Simulasyon
 
 on:
   workflow_dispatch:
     inputs:
       action:
-        description: "Islem (run = paralel calistir, arm_capture = sifirdan yakala, append_capture = eskileri silmeden yeni tur ekle)"
+        description: "Islem (run = paralel simulasyon, auto_tune = cok-turlu otonom optimizasyon, arm_capture / append_capture)"
         required: true
         type: choice
         default: "run"
         options:
           - run
+          - auto_tune
           - arm_capture
           - append_capture
       draft_tag:
@@ -38,6 +39,16 @@ on:
           - compact
           - crops_only
           - all
+      max_rounds:
+        description: "auto_tune icin maksimum tur sayisi (1..3; plato yakalanirsa erken durur)"
+        required: false
+        type: string
+        default: "3"
+      use_saved_tuning:
+        description: "Son sim_tune_*.zip icindeki tuning_best.json ayarini kullan"
+        required: false
+        type: boolean
+        default: false
       max_zip_mb:
         description: "Maksimum sim_out ZIP boyutu (MB, <100MB guvenli sinir; varsayilan 88)"
         required: false
@@ -79,6 +90,7 @@ permissions:
 
 jobs:
   plan:
+    if: inputs.action != 'auto_tune'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -246,6 +258,7 @@ jobs:
           SIM_FONT_SCALE: ${{ inputs.font_scale }}
           SIM_FORMAT_MODE: ${{ inputs.format_mode }}
           SIM_ART_TEXT_MODE: ${{ inputs.art_text_mode }}
+          SIM_USE_SAVED_TUNING: ${{ inputs.use_saved_tuning }}
         run: |
           set -e
           PY_BIN="$HOME/.cache/turkceyap_venv/bin/python"
@@ -253,6 +266,10 @@ jobs:
           MASK_ARG=""
           if [ "$SIM_SAVE_MASKS" = "true" ]; then
             MASK_ARG="--save-masks"
+          fi
+          TUNE_ARG=""
+          if [ "$SIM_USE_SAVED_TUNING" = "true" ]; then
+            TUNE_ARG="--use-saved-tuning"
           fi
           "$PY_BIN" -u _cloud_src/tools/sim_runner.py \
             --action worker_shard \
@@ -264,7 +281,7 @@ jobs:
             --format-mode "$SIM_FORMAT_MODE" \
             --art-text-mode "$SIM_ART_TEXT_MODE" \
             --src-root "_cloud_src" \
-            $MASK_ARG
+            $MASK_ARG $TUNE_ARG
 
   merge:
     needs: [plan, worker]
@@ -318,6 +335,7 @@ jobs:
           SIM_FONT_SCALE: ${{ inputs.font_scale }}
           SIM_FORMAT_MODE: ${{ inputs.format_mode }}
           SIM_ART_TEXT_MODE: ${{ inputs.art_text_mode }}
+          SIM_USE_SAVED_TUNING: ${{ inputs.use_saved_tuning }}
         run: |
           set -e
           PY_BIN="$HOME/.cache/turkceyap_venv/bin/python"
@@ -325,6 +343,10 @@ jobs:
           MASK_ARG=""
           if [ "$SIM_SAVE_MASKS" = "true" ]; then
             MASK_ARG="--save-masks"
+          fi
+          TUNE_ARG=""
+          if [ "$SIM_USE_SAVED_TUNING" = "true" ]; then
+            TUNE_ARG="--use-saved-tuning"
           fi
           "$PY_BIN" -u _cloud_src/tools/sim_runner.py \
             --action merge_shards \
@@ -338,4 +360,510 @@ jobs:
             --format-mode "$SIM_FORMAT_MODE" \
             --art-text-mode "$SIM_ART_TEXT_MODE" \
             --src-root "_cloud_src" \
-            $MASK_ARG
+            $MASK_ARG $TUNE_ARG
+
+  t1_plan:
+    if: inputs.action == 'auto_tune'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      should_run: ${{ steps.tp.outputs.should_run }}
+      cands_json: ${{ steps.tp.outputs.cands_json }}
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Kaynak ZIP icinden motoru cikar
+        run: |
+          set -e
+          rm -rf _cloud_src && mkdir -p _cloud_src
+          unzip -q -o "turkceyap.zip" -d _cloud_src
+      - name: Bulut onbellegi (cloud_translate ile ortak)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/turkceyap_fonts
+            ~/.cache/turkceyap_models
+            ~/.cache/turkceyap_java_cache
+            ~/.cache/turkceyap_venv
+            ~/.cache/rapidocr
+          key: turkceyap-cloud-v13-v5pro-${{ runner.os }}
+          restore-keys: |
+            turkceyap-cloud-v13-v5pro-
+            turkceyap-cloud-v11-syspy-
+      - name: Python sanal ortamini dogrula
+        run: |
+          set -e
+          VENV="$HOME/.cache/turkceyap_venv"
+          mkdir -p "$HOME/.cache/turkceyap_models" "$HOME/.cache/turkceyap_java_cache"
+          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import rapidocr, rapidocr_onnxruntime, onnxruntime, cv2, PIL, pillow_avif, numpy, requests, wordninja" 2>/dev/null; then
+            rm -rf "$VENV" && python3 -m venv "$VENV"
+            "$VENV/bin/pip" install --quiet --no-cache-dir rapidocr rapidocr-onnxruntime onnxruntime opencv-python-headless Pillow pillow-avif-plugin numpy requests wordninja pyyaml
+          fi
+      - name: Auto-Tune Tur 1 Planla
+        id: tp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          PYTHONUNBUFFERED: "1"
+          SIM_DRAFT_TAG: ${{ inputs.draft_tag }}
+          SIM_MAX_ROUNDS: ${{ inputs.max_rounds }}
+          SIM_USE_SAVED_TUNING: ${{ inputs.use_saved_tuning }}
+        run: |
+          set -e
+          PY_BIN="$HOME/.cache/turkceyap_venv/bin/python"
+          [ -x "$PY_BIN" ] || PY_BIN="python3"
+          SAVED_ARG=""
+          [ "$SIM_USE_SAVED_TUNING" = "true" ] && SAVED_ARG="--use-saved-tuning"
+          "$PY_BIN" -u _cloud_src/tools/sim_autotune.py \
+            --action plan --draft-tag "$SIM_DRAFT_TAG" --round-idx 1 --max-rounds "${SIM_MAX_ROUNDS:-3}" \
+            --plan-out "$GITHUB_OUTPUT" --src-root "_cloud_src" $SAVED_ARG
+
+  t1_worker:
+    needs: [t1_plan]
+    if: needs.t1_plan.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        cand: ${{ fromJson(needs.t1_plan.outputs.cands_json) }}
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Kaynak ZIP icinden motoru cikar
+        run: |
+          set -e
+          rm -rf _cloud_src && mkdir -p _cloud_src
+          unzip -q -o "turkceyap.zip" -d _cloud_src
+      - name: Bulut onbellegi (cloud_translate ile ortak)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/turkceyap_fonts
+            ~/.cache/turkceyap_models
+            ~/.cache/turkceyap_java_cache
+            ~/.cache/turkceyap_venv
+            ~/.cache/rapidocr
+          key: turkceyap-cloud-v13-v5pro-${{ runner.os }}
+          restore-keys: |
+            turkceyap-cloud-v13-v5pro-
+            turkceyap-cloud-v11-syspy-
+      - name: Auto-Tune Tur 1 Aday ${{ matrix.cand }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          PYTHONUNBUFFERED: "1"
+          SIM_DRAFT_TAG: ${{ inputs.draft_tag }}
+          SIM_CAND: ${{ matrix.cand }}
+          SIM_FONT_STYLE: ${{ inputs.font_style }}
+          SIM_FONT_SCALE: ${{ inputs.font_scale }}
+          SIM_FORMAT_MODE: ${{ inputs.format_mode }}
+          SIM_ART_TEXT_MODE: ${{ inputs.art_text_mode }}
+        run: |
+          set -e
+          PY_BIN="$HOME/.cache/turkceyap_venv/bin/python"
+          [ -x "$PY_BIN" ] || PY_BIN="python3"
+          "$PY_BIN" -u _cloud_src/tools/sim_autotune.py \
+            --action worker --draft-tag "$SIM_DRAFT_TAG" --round-idx 1 --cand-id "$SIM_CAND" \
+            --font-style "$SIM_FONT_STYLE" --font-scale "$SIM_FONT_SCALE" \
+            --format-mode "$SIM_FORMAT_MODE" --art-text-mode "$SIM_ART_TEXT_MODE" \
+            --src-root "_cloud_src"
+
+  t1_merge:
+    needs: [t1_plan, t1_worker]
+    if: always() && needs.t1_plan.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      continue_next: ${{ steps.tm.outputs.continue_next }}
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Kaynak ZIP icinden motoru cikar
+        run: |
+          set -e
+          rm -rf _cloud_src && mkdir -p _cloud_src
+          unzip -q -o "turkceyap.zip" -d _cloud_src
+      - name: Bulut onbellegi (cloud_translate ile ortak)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/turkceyap_fonts
+            ~/.cache/turkceyap_models
+            ~/.cache/turkceyap_java_cache
+            ~/.cache/turkceyap_venv
+            ~/.cache/rapidocr
+          key: turkceyap-cloud-v13-v5pro-${{ runner.os }}
+          restore-keys: |
+            turkceyap-cloud-v13-v5pro-
+            turkceyap-cloud-v11-syspy-
+      - name: Auto-Tune Tur 1 Guvenlik Kapilari & Kor Dogrulama
+        id: tm
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          PYTHONUNBUFFERED: "1"
+          SIM_DRAFT_TAG: ${{ inputs.draft_tag }}
+          SIM_MAX_ROUNDS: ${{ inputs.max_rounds }}
+          SIM_FONT_STYLE: ${{ inputs.font_style }}
+          SIM_FONT_SCALE: ${{ inputs.font_scale }}
+          SIM_FORMAT_MODE: ${{ inputs.format_mode }}
+          SIM_ART_TEXT_MODE: ${{ inputs.art_text_mode }}
+        run: |
+          set -e
+          PY_BIN="$HOME/.cache/turkceyap_venv/bin/python"
+          [ -x "$PY_BIN" ] || PY_BIN="python3"
+          "$PY_BIN" -u _cloud_src/tools/sim_autotune.py \
+            --action merge --draft-tag "$SIM_DRAFT_TAG" --round-idx 1 --max-rounds "${SIM_MAX_ROUNDS:-3}" \
+            --merge-out "$GITHUB_OUTPUT" \
+            --font-style "$SIM_FONT_STYLE" --font-scale "$SIM_FONT_SCALE" \
+            --format-mode "$SIM_FORMAT_MODE" --art-text-mode "$SIM_ART_TEXT_MODE" \
+            --src-root "_cloud_src"
+
+  t2_plan:
+    needs: [t1_merge]
+    if: inputs.action == 'auto_tune' && needs.t1_merge.outputs.continue_next == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      should_run: ${{ steps.tp.outputs.should_run }}
+      cands_json: ${{ steps.tp.outputs.cands_json }}
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Kaynak ZIP icinden motoru cikar
+        run: |
+          set -e
+          rm -rf _cloud_src && mkdir -p _cloud_src
+          unzip -q -o "turkceyap.zip" -d _cloud_src
+      - name: Bulut onbellegi (cloud_translate ile ortak)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/turkceyap_fonts
+            ~/.cache/turkceyap_models
+            ~/.cache/turkceyap_java_cache
+            ~/.cache/turkceyap_venv
+            ~/.cache/rapidocr
+          key: turkceyap-cloud-v13-v5pro-${{ runner.os }}
+          restore-keys: |
+            turkceyap-cloud-v13-v5pro-
+            turkceyap-cloud-v11-syspy-
+      - name: Python sanal ortamini dogrula
+        run: |
+          set -e
+          VENV="$HOME/.cache/turkceyap_venv"
+          mkdir -p "$HOME/.cache/turkceyap_models" "$HOME/.cache/turkceyap_java_cache"
+          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import rapidocr, rapidocr_onnxruntime, onnxruntime, cv2, PIL, pillow_avif, numpy, requests, wordninja" 2>/dev/null; then
+            rm -rf "$VENV" && python3 -m venv "$VENV"
+            "$VENV/bin/pip" install --quiet --no-cache-dir rapidocr rapidocr-onnxruntime onnxruntime opencv-python-headless Pillow pillow-avif-plugin numpy requests wordninja pyyaml
+          fi
+      - name: Auto-Tune Tur 2 Planla
+        id: tp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          PYTHONUNBUFFERED: "1"
+          SIM_DRAFT_TAG: ${{ inputs.draft_tag }}
+          SIM_MAX_ROUNDS: ${{ inputs.max_rounds }}
+          SIM_USE_SAVED_TUNING: ${{ inputs.use_saved_tuning }}
+        run: |
+          set -e
+          PY_BIN="$HOME/.cache/turkceyap_venv/bin/python"
+          [ -x "$PY_BIN" ] || PY_BIN="python3"
+          SAVED_ARG=""
+          [ "$SIM_USE_SAVED_TUNING" = "true" ] && SAVED_ARG="--use-saved-tuning"
+          "$PY_BIN" -u _cloud_src/tools/sim_autotune.py \
+            --action plan --draft-tag "$SIM_DRAFT_TAG" --round-idx 2 --max-rounds "${SIM_MAX_ROUNDS:-3}" \
+            --plan-out "$GITHUB_OUTPUT" --src-root "_cloud_src" $SAVED_ARG
+
+  t2_worker:
+    needs: [t2_plan]
+    if: needs.t2_plan.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        cand: ${{ fromJson(needs.t2_plan.outputs.cands_json) }}
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Kaynak ZIP icinden motoru cikar
+        run: |
+          set -e
+          rm -rf _cloud_src && mkdir -p _cloud_src
+          unzip -q -o "turkceyap.zip" -d _cloud_src
+      - name: Bulut onbellegi (cloud_translate ile ortak)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/turkceyap_fonts
+            ~/.cache/turkceyap_models
+            ~/.cache/turkceyap_java_cache
+            ~/.cache/turkceyap_venv
+            ~/.cache/rapidocr
+          key: turkceyap-cloud-v13-v5pro-${{ runner.os }}
+          restore-keys: |
+            turkceyap-cloud-v13-v5pro-
+            turkceyap-cloud-v11-syspy-
+      - name: Auto-Tune Tur 2 Aday ${{ matrix.cand }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          PYTHONUNBUFFERED: "1"
+          SIM_DRAFT_TAG: ${{ inputs.draft_tag }}
+          SIM_CAND: ${{ matrix.cand }}
+          SIM_FONT_STYLE: ${{ inputs.font_style }}
+          SIM_FONT_SCALE: ${{ inputs.font_scale }}
+          SIM_FORMAT_MODE: ${{ inputs.format_mode }}
+          SIM_ART_TEXT_MODE: ${{ inputs.art_text_mode }}
+        run: |
+          set -e
+          PY_BIN="$HOME/.cache/turkceyap_venv/bin/python"
+          [ -x "$PY_BIN" ] || PY_BIN="python3"
+          "$PY_BIN" -u _cloud_src/tools/sim_autotune.py \
+            --action worker --draft-tag "$SIM_DRAFT_TAG" --round-idx 2 --cand-id "$SIM_CAND" \
+            --font-style "$SIM_FONT_STYLE" --font-scale "$SIM_FONT_SCALE" \
+            --format-mode "$SIM_FORMAT_MODE" --art-text-mode "$SIM_ART_TEXT_MODE" \
+            --src-root "_cloud_src"
+
+  t2_merge:
+    needs: [t2_plan, t2_worker]
+    if: always() && needs.t2_plan.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      continue_next: ${{ steps.tm.outputs.continue_next }}
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Kaynak ZIP icinden motoru cikar
+        run: |
+          set -e
+          rm -rf _cloud_src && mkdir -p _cloud_src
+          unzip -q -o "turkceyap.zip" -d _cloud_src
+      - name: Bulut onbellegi (cloud_translate ile ortak)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/turkceyap_fonts
+            ~/.cache/turkceyap_models
+            ~/.cache/turkceyap_java_cache
+            ~/.cache/turkceyap_venv
+            ~/.cache/rapidocr
+          key: turkceyap-cloud-v13-v5pro-${{ runner.os }}
+          restore-keys: |
+            turkceyap-cloud-v13-v5pro-
+            turkceyap-cloud-v11-syspy-
+      - name: Auto-Tune Tur 2 Guvenlik Kapilari & Kor Dogrulama
+        id: tm
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          PYTHONUNBUFFERED: "1"
+          SIM_DRAFT_TAG: ${{ inputs.draft_tag }}
+          SIM_MAX_ROUNDS: ${{ inputs.max_rounds }}
+          SIM_FONT_STYLE: ${{ inputs.font_style }}
+          SIM_FONT_SCALE: ${{ inputs.font_scale }}
+          SIM_FORMAT_MODE: ${{ inputs.format_mode }}
+          SIM_ART_TEXT_MODE: ${{ inputs.art_text_mode }}
+        run: |
+          set -e
+          PY_BIN="$HOME/.cache/turkceyap_venv/bin/python"
+          [ -x "$PY_BIN" ] || PY_BIN="python3"
+          "$PY_BIN" -u _cloud_src/tools/sim_autotune.py \
+            --action merge --draft-tag "$SIM_DRAFT_TAG" --round-idx 2 --max-rounds "${SIM_MAX_ROUNDS:-3}" \
+            --merge-out "$GITHUB_OUTPUT" \
+            --font-style "$SIM_FONT_STYLE" --font-scale "$SIM_FONT_SCALE" \
+            --format-mode "$SIM_FORMAT_MODE" --art-text-mode "$SIM_ART_TEXT_MODE" \
+            --src-root "_cloud_src"
+
+  t3_plan:
+    needs: [t2_merge]
+    if: inputs.action == 'auto_tune' && needs.t2_merge.outputs.continue_next == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      should_run: ${{ steps.tp.outputs.should_run }}
+      cands_json: ${{ steps.tp.outputs.cands_json }}
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Kaynak ZIP icinden motoru cikar
+        run: |
+          set -e
+          rm -rf _cloud_src && mkdir -p _cloud_src
+          unzip -q -o "turkceyap.zip" -d _cloud_src
+      - name: Bulut onbellegi (cloud_translate ile ortak)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/turkceyap_fonts
+            ~/.cache/turkceyap_models
+            ~/.cache/turkceyap_java_cache
+            ~/.cache/turkceyap_venv
+            ~/.cache/rapidocr
+          key: turkceyap-cloud-v13-v5pro-${{ runner.os }}
+          restore-keys: |
+            turkceyap-cloud-v13-v5pro-
+            turkceyap-cloud-v11-syspy-
+      - name: Python sanal ortamini dogrula
+        run: |
+          set -e
+          VENV="$HOME/.cache/turkceyap_venv"
+          mkdir -p "$HOME/.cache/turkceyap_models" "$HOME/.cache/turkceyap_java_cache"
+          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import rapidocr, rapidocr_onnxruntime, onnxruntime, cv2, PIL, pillow_avif, numpy, requests, wordninja" 2>/dev/null; then
+            rm -rf "$VENV" && python3 -m venv "$VENV"
+            "$VENV/bin/pip" install --quiet --no-cache-dir rapidocr rapidocr-onnxruntime onnxruntime opencv-python-headless Pillow pillow-avif-plugin numpy requests wordninja pyyaml
+          fi
+      - name: Auto-Tune Tur 3 Planla
+        id: tp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          PYTHONUNBUFFERED: "1"
+          SIM_DRAFT_TAG: ${{ inputs.draft_tag }}
+          SIM_MAX_ROUNDS: ${{ inputs.max_rounds }}
+          SIM_USE_SAVED_TUNING: ${{ inputs.use_saved_tuning }}
+        run: |
+          set -e
+          PY_BIN="$HOME/.cache/turkceyap_venv/bin/python"
+          [ -x "$PY_BIN" ] || PY_BIN="python3"
+          SAVED_ARG=""
+          [ "$SIM_USE_SAVED_TUNING" = "true" ] && SAVED_ARG="--use-saved-tuning"
+          "$PY_BIN" -u _cloud_src/tools/sim_autotune.py \
+            --action plan --draft-tag "$SIM_DRAFT_TAG" --round-idx 3 --max-rounds "${SIM_MAX_ROUNDS:-3}" \
+            --plan-out "$GITHUB_OUTPUT" --src-root "_cloud_src" $SAVED_ARG
+
+  t3_worker:
+    needs: [t3_plan]
+    if: needs.t3_plan.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        cand: ${{ fromJson(needs.t3_plan.outputs.cands_json) }}
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Kaynak ZIP icinden motoru cikar
+        run: |
+          set -e
+          rm -rf _cloud_src && mkdir -p _cloud_src
+          unzip -q -o "turkceyap.zip" -d _cloud_src
+      - name: Bulut onbellegi (cloud_translate ile ortak)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/turkceyap_fonts
+            ~/.cache/turkceyap_models
+            ~/.cache/turkceyap_java_cache
+            ~/.cache/turkceyap_venv
+            ~/.cache/rapidocr
+          key: turkceyap-cloud-v13-v5pro-${{ runner.os }}
+          restore-keys: |
+            turkceyap-cloud-v13-v5pro-
+            turkceyap-cloud-v11-syspy-
+      - name: Auto-Tune Tur 3 Aday ${{ matrix.cand }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          PYTHONUNBUFFERED: "1"
+          SIM_DRAFT_TAG: ${{ inputs.draft_tag }}
+          SIM_CAND: ${{ matrix.cand }}
+          SIM_FONT_STYLE: ${{ inputs.font_style }}
+          SIM_FONT_SCALE: ${{ inputs.font_scale }}
+          SIM_FORMAT_MODE: ${{ inputs.format_mode }}
+          SIM_ART_TEXT_MODE: ${{ inputs.art_text_mode }}
+        run: |
+          set -e
+          PY_BIN="$HOME/.cache/turkceyap_venv/bin/python"
+          [ -x "$PY_BIN" ] || PY_BIN="python3"
+          "$PY_BIN" -u _cloud_src/tools/sim_autotune.py \
+            --action worker --draft-tag "$SIM_DRAFT_TAG" --round-idx 3 --cand-id "$SIM_CAND" \
+            --font-style "$SIM_FONT_STYLE" --font-scale "$SIM_FONT_SCALE" \
+            --format-mode "$SIM_FORMAT_MODE" --art-text-mode "$SIM_ART_TEXT_MODE" \
+            --src-root "_cloud_src"
+
+  t3_merge:
+    needs: [t3_plan, t3_worker]
+    if: always() && needs.t3_plan.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      continue_next: ${{ steps.tm.outputs.continue_next }}
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Kaynak ZIP icinden motoru cikar
+        run: |
+          set -e
+          rm -rf _cloud_src && mkdir -p _cloud_src
+          unzip -q -o "turkceyap.zip" -d _cloud_src
+      - name: Bulut onbellegi (cloud_translate ile ortak)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/turkceyap_fonts
+            ~/.cache/turkceyap_models
+            ~/.cache/turkceyap_java_cache
+            ~/.cache/turkceyap_venv
+            ~/.cache/rapidocr
+          key: turkceyap-cloud-v13-v5pro-${{ runner.os }}
+          restore-keys: |
+            turkceyap-cloud-v13-v5pro-
+            turkceyap-cloud-v11-syspy-
+      - name: Auto-Tune Tur 3 Guvenlik Kapilari & Kor Dogrulama
+        id: tm
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          PYTHONUNBUFFERED: "1"
+          SIM_DRAFT_TAG: ${{ inputs.draft_tag }}
+          SIM_MAX_ROUNDS: ${{ inputs.max_rounds }}
+          SIM_FONT_STYLE: ${{ inputs.font_style }}
+          SIM_FONT_SCALE: ${{ inputs.font_scale }}
+          SIM_FORMAT_MODE: ${{ inputs.format_mode }}
+          SIM_ART_TEXT_MODE: ${{ inputs.art_text_mode }}
+        run: |
+          set -e
+          PY_BIN="$HOME/.cache/turkceyap_venv/bin/python"
+          [ -x "$PY_BIN" ] || PY_BIN="python3"
+          "$PY_BIN" -u _cloud_src/tools/sim_autotune.py \
+            --action merge --draft-tag "$SIM_DRAFT_TAG" --round-idx 3 --max-rounds "${SIM_MAX_ROUNDS:-3}" \
+            --merge-out "$GITHUB_OUTPUT" \
+            --font-style "$SIM_FONT_STYLE" --font-scale "$SIM_FONT_SCALE" \
+            --format-mode "$SIM_FORMAT_MODE" --art-text-mode "$SIM_ART_TEXT_MODE" \
+            --src-root "_cloud_src"
